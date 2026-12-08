@@ -17,6 +17,8 @@ pub struct Session {
     pub recent_gameinfo: Vec<PathBuf>,
     /// Previously used studiomdl.exe paths, most recent first (never includes the current one).
     pub recent_studiomdl: Vec<PathBuf>,
+    /// vbsp.exe the Map Decompiler verifies with (None: the best match found on this computer)
+    pub vbsp: Option<PathBuf>,
 }
 
 /// Put `p` at the front of a recent list (case-insensitive dedupe, Windows paths), capped.
@@ -79,6 +81,9 @@ impl Session {
         for p in &self.recent_studiomdl {
             s.push_str(&format!("recent_studiomdl = {}\n", p.display()));
         }
+        if let Some(p) = &self.vbsp {
+            s.push_str(&format!("vbsp = {}\n", p.display()));
+        }
         std::fs::write(self.settings_path(), s)
     }
 
@@ -95,6 +100,7 @@ impl Session {
         let mut studiomdl = None;
         let mut recent_gameinfo: Vec<PathBuf> = Vec::new();
         let mut recent_studiomdl: Vec<PathBuf> = Vec::new();
+        let mut vbsp = None;
         for line in text.lines() {
             let l = line.trim();
             if l.starts_with("//") || l.is_empty() {
@@ -107,6 +113,7 @@ impl Session {
                 "studiomdl" if !v.is_empty() => studiomdl = Some(PathBuf::from(v)),
                 "recent_gameinfo" if !v.is_empty() && recent_gameinfo.len() < MAX_RECENT => recent_gameinfo.push(PathBuf::from(v)),
                 "recent_studiomdl" if !v.is_empty() && recent_studiomdl.len() < MAX_RECENT => recent_studiomdl.push(PathBuf::from(v)),
+                "vbsp" if !v.is_empty() => vbsp = Some(PathBuf::from(v)),
                 _ => {}
             }
         }
@@ -115,7 +122,7 @@ impl Session {
         if let Some(cur) = &studiomdl {
             recent_studiomdl.retain(|p| !same_path(p, cur));
         }
-        Ok(Session { name: name.to_string(), dir: dir.to_path_buf(), gameinfo, studiomdl, recent_gameinfo, recent_studiomdl })
+        Ok(Session { name: name.to_string(), dir: dir.to_path_buf(), gameinfo, studiomdl, recent_gameinfo, recent_studiomdl, vbsp })
     }
 }
 
@@ -158,6 +165,11 @@ mod tests {
         assert_eq!(l.recent_gameinfo, s.recent_gameinfo);
         assert_eq!(l.recent_studiomdl, s.recent_studiomdl);
         assert_eq!(l.studiomdl, s.studiomdl);
+        assert_eq!(l.vbsp, None);
+        let mut s = l;
+        s.vbsp = Some(PathBuf::from(r"C:\z\bin\vbsp.exe"));
+        s.save().unwrap();
+        assert_eq!(Session::load("t", &dir).unwrap().vbsp, s.vbsp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

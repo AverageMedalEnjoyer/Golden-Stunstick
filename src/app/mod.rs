@@ -6,7 +6,7 @@ pub mod theme;
 
 use crate::gamefs::GameFs;
 use crate::render::SharedRenderer;
-use crate::tabs::{animator::AnimatorTab, compiler::CompilerTab, model_viewer::ModelViewerTab};
+use crate::tabs::{animator::AnimatorTab, compiler::CompilerTab, map_decompiler::MapDecompilerTab, model_viewer::ModelViewerTab};
 use eframe::egui::{self, Color32, RichText};
 use files::FilesDir;
 use session::Session;
@@ -27,6 +27,7 @@ pub enum Tab {
     Animator,
     ModelViewer,
     Compiler,
+    MapDecompiler,
 }
 
 /// State shared with every tab.
@@ -77,6 +78,7 @@ pub struct GoldenStunstick {
     mounting: Option<Receiver<Result<GameFs, String>>>,
     viewer: ModelViewerTab,
     compiler: CompilerTab,
+    map_decompiler: MapDecompilerTab,
     animator: AnimatorTab,
     last_title: String,
     /// model requested on the command line, opened once the game is mounted
@@ -114,6 +116,7 @@ impl GoldenStunstick {
             mounting: None,
             viewer: ModelViewerTab::default(),
             compiler: CompilerTab::default(),
+            map_decompiler: MapDecompilerTab::default(),
             animator: AnimatorTab::default(),
             last_title: String::new(),
             pending_model: None,
@@ -121,8 +124,10 @@ impl GoldenStunstick {
         }
     }
 
-    /// Command line: `--session <name>` opens a session, `--tab animator|viewer|compiler`
+    /// Command line: `--session <name>` opens a session, `--tab animator|viewer|compiler|mapdecompiler`
     /// picks the tab and `--model <models/...mdl>` opens a model in the viewer.
+    /// `--decompile-map <bsp or maps/name.bsp>` (with `--map-out`, `--map-ref`, `--map-vmf-dir`,
+    /// `--autofix`, `--ask-fixes`, `--approve-fixes`, `--screenshot`) runs the Map Decompiler.
     pub fn apply_args(&mut self, args: &[String]) {
         let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
         if let Some(name) = get("--session") {
@@ -136,6 +141,7 @@ impl GoldenStunstick {
             Some("animator") => self.tab = Tab::Animator,
             Some("compiler") => self.tab = Tab::Compiler,
             Some("viewer") => self.tab = Tab::ModelViewer,
+            Some("mapdecompiler") | Some("map") => self.tab = Tab::MapDecompiler,
             _ => {}
         }
         if let Some(qc) = get("--qc") {
@@ -155,6 +161,13 @@ impl GoldenStunstick {
             let has = |k: &str| args.iter().any(|a| a == k);
             self.compiler.cli_decompile(m, get("--decompile-out").map(PathBuf::from), has("--autofix"), has("--ask-fixes"), has("--approve-fixes"), get("--screenshot").map(PathBuf::from));
         }
+        let map = get("--decompile-map");
+        if map.is_some() || self.tab == Tab::MapDecompiler {
+            self.tab = Tab::MapDecompiler;
+            let has = |k: &str| args.iter().any(|a| a == k);
+            let vmf_dirs: Vec<PathBuf> = args.windows(2).filter(|w| w[0] == "--map-vmf-dir").map(|w| PathBuf::from(&w[1])).collect();
+            self.map_decompiler.cli_decompile(map, get("--map-out").map(PathBuf::from), get("--map-ref").map(PathBuf::from), vmf_dirs, has("--autofix"), has("--ask-fixes"), has("--approve-fixes"), get("--screenshot").map(PathBuf::from));
+        }
         self.pending_model = get("--model");
         self.pending_seq = get("--seq");
         if args.iter().any(|a| a == "--no-sound") {
@@ -163,7 +176,7 @@ impl GoldenStunstick {
         if let Some(p) = get("--viewer-page") {
             self.viewer.set_panel(&p);
         }
-        if let Some(p) = get("--screenshot").filter(|_| self.tab != Tab::Compiler) {
+        if let Some(p) = get("--screenshot").filter(|_| self.tab != Tab::Compiler && self.tab != Tab::MapDecompiler) {
             let focus = get("--focus-bone").map(|b| (b, get("--focus-dist").and_then(|d| d.parse().ok()).unwrap_or(12.0)));
             if self.tab == Tab::Animator {
                 self.animator.cli_screenshot(PathBuf::from(p), focus);
@@ -181,6 +194,10 @@ impl GoldenStunstick {
         self.mount(&s.gameinfo);
         self.viewer = ModelViewerTab::default();
         self.compiler = CompilerTab::default();
+        // (a command-line map decompile waits for the session's game to mount)
+        if !self.map_decompiler.has_cli() {
+            self.map_decompiler = MapDecompilerTab::default();
+        }
         self.animator = AnimatorTab::default();
         let _ = std::fs::create_dir_all(s.animations_dir());
         let _ = std::fs::create_dir_all(s.logs_dir());
@@ -351,7 +368,7 @@ impl GoldenStunstick {
         });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            for (t, label) in [(Tab::Animator, "Animator"), (Tab::ModelViewer, "Model Viewer"), (Tab::Compiler, "Compiler & Decompiler")] {
+            for (t, label) in [(Tab::Animator, "Animator"), (Tab::ModelViewer, "Model Viewer"), (Tab::Compiler, "Compiler & Decompiler"), (Tab::MapDecompiler, "Map Decompiler")] {
                 let sel = self.tab == t;
                 let text = if sel { RichText::new(label).strong().color(accent) } else { RichText::new(label) };
                 if ui.add(egui::Button::selectable(sel, text).min_size(egui::vec2(150.0, 26.0))).clicked() {
@@ -628,7 +645,7 @@ impl GoldenStunstick {
             ui.heading(RichText::new("Golden Stunstick").size(30.0).color(self.shared.theme.accent));
             ui.label("Source engine modding workbench");
             ui.add_space(16.0);
-            ui.label("Start with Files > New Session (or Open Session) to unlock the Animator, Model Viewer and Compiler & Decompiler.");
+            ui.label("Start with Files > New Session (or Open Session) to unlock the Animator, Model Viewer, Compiler & Decompiler and Map Decompiler.");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
@@ -683,6 +700,7 @@ impl eframe::App for GoldenStunstick {
             match self.tab {
                 Tab::ModelViewer => self.viewer.ui(ui, &mut self.shared),
                 Tab::Compiler => self.compiler.ui(ui, &mut self.shared),
+                Tab::MapDecompiler => self.map_decompiler.ui(ui, &mut self.shared),
                 Tab::Animator => self.animator.ui(ui, &mut self.shared),
             }
         });

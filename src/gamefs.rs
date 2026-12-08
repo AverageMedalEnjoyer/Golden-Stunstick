@@ -68,6 +68,8 @@ pub struct GameFs {
     pub game_name: String,
     pub sources: Vec<MountSource>,
     pub report: Vec<MountReportLine>,
+    /// mount each folder's pak01_dir.vpk as the Left 4 Dead-branch engines do
+    pub auto_pak01: bool,
 }
 
 fn steam_app_folder(appid: u32) -> Option<&'static str> {
@@ -136,12 +138,15 @@ impl GameFs {
         let game_dir = gameinfo.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let appid = kv.path(&["FileSystem", "SteamAppId"]).and_then(|k| k.str()).and_then(|s| s.trim().parse().ok());
         let engine_root = engine_override.map(|p| p.to_path_buf()).unwrap_or_else(|| guess_engine_root(gameinfo, appid));
-        let mut fs = GameFs { gameinfo: gameinfo.to_path_buf(), game_dir: game_dir.clone(), engine_root: engine_root.clone(), game_name, sources: Vec::new(), report: Vec::new() };
+        let mut fs = GameFs { gameinfo: gameinfo.to_path_buf(), game_dir: game_dir.clone(), engine_root: engine_root.clone(), game_name, sources: Vec::new(), report: Vec::new(), auto_pak01: false };
 
         let Some(sp) = kv.path(&["FileSystem", "SearchPaths"]) else {
             return Err("gameinfo.txt has no FileSystem/SearchPaths block".into());
         };
         let mut seen: HashMap<PathBuf, ()> = HashMap::new();
+        // Left 4 Dead-branch engines (L4D, L4D2, Portal 2, CS:GO, Alien Swarm) list only
+        // folders and mount each folder's pak01_dir.vpk on their own, ahead of the folder
+        fs.auto_pak01 = !sp.children().iter().any(|e| e.str().map(|s| s.trim().to_ascii_lowercase().ends_with(".vpk")).unwrap_or(false));
         for entry in sp.children() {
             let ids: Vec<String> = entry.key.split('+').map(|s| s.trim().to_ascii_lowercase()).collect();
             if !ids.iter().any(|i| i == "game") {
@@ -204,6 +209,12 @@ impl GameFs {
         }
         seen.insert(p.clone(), ());
         if p.is_dir() {
+            if self.auto_pak01 {
+                let pak = p.join("pak01_dir.vpk");
+                if pak.is_file() {
+                    self.add_vpk(raw, pak, seen);
+                }
+            }
             self.report.push(MountReportLine { raw: raw.into(), resolved: p.display().to_string(), ok: true, note: "folder".into() });
             self.sources.push(MountSource { label: raw.into(), kind: SourceKind::Dir(p) });
         } else {
@@ -297,6 +308,36 @@ impl GameFs {
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+
+    /// Every `maps/*.bsp` across every source (first source wins), sorted.
+    pub fn list_maps(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in &self.sources {
+            match &s.kind {
+                SourceKind::Vpk(v) => {
+                    for k in v.entries.keys() {
+                        if k.starts_with("maps/") && k.ends_with(".bsp") && !k[5..].contains('/') {
+                            out.push(k.clone());
+                        }
+                    }
+                }
+                SourceKind::Dir(d) => {
+                    let Ok(rd) = std::fs::read_dir(d.join("maps")) else { continue };
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bsp")) {
+                            if let Some(n) = p.file_name() {
+                                out.push(vpk::normalize(&format!("maps/{}", n.to_string_lossy())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
         out
     }
 

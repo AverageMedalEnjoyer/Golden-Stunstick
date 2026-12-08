@@ -1,9 +1,12 @@
 pub mod bin;
+pub mod bsp;
 pub mod dmx;
 pub mod keyvalues;
 pub mod mdl;
 pub mod phy;
 pub mod qc;
 pub mod smd;
+pub mod vmf;
 pub mod vpk;
 pub mod vtf;
+pub mod zip;

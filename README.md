@@ -19,6 +19,10 @@ A Source engine modding workbench in a single Windows EXE:
 - **Compiler & Decompiler** – a Crowbar-style front end for `studiomdl.exe` with QC pre-checks,
   short error summaries, suggested fixes and `compileerror_<date>.txt` logs, plus a decompiler that
   **verifies its own output** by recompiling it and comparing the result with the original model.
+- **Map Decompiler** – BSP → Hammer VMF, in the spirit of BSPSource, with every brush side written
+  so vbsp gets the exact plane back, and the same **Accuracy Report** and automatic / approved
+  fixes: the VMF is compiled again with vbsp and compared with the original BSP. Given a VMF of
+  the map, it also brings back what a BSP cannot hold: func_detail entities, visgroups and groups.
 
 Everything the program needs is built into `GoldenStunstick.exe` (icon, fonts, shaders, the C runtime).
 The only thing created at runtime is the `goldenstunstick_files` folder next to the EXE.
@@ -86,6 +90,13 @@ cargo test --test animator_export -- --ignored --nocapture
 everything (see [docs/CompilerDecompiler.md](docs/CompilerDecompiler.md)). Pick models with
 `$env:GS_RT_MODELS = "models/player/heavy_animations.mdl"`.
 
+```powershell
+cargo test --release --test map_decompile round_trip -- --ignored --nocapture
+```
+
+decompiles the map in `GS_BSP`, compiles it with `GS_VBSP` for the game in `GS_GAMEINFO` and
+compares (see [docs/MapDecompiler.md](docs/MapDecompiler.md#tests)).
+
 ---
 
 ## Using it
@@ -93,7 +104,7 @@ everything (see [docs/CompilerDecompiler.md](docs/CompilerDecompiler.md)). Pick 
 1. **Files ▸ New Session** – give the session a name, pick the game's `gameinfo.txt` and,
    optionally, `studiomdl.exe`. The tabs stay hidden until a session is open.
 2. **Files ▸ Open Session** – lists every folder in `goldenstunstick_files\sessions\`.
-3. Pick a tab: **Animator**, **Model Viewer** or **Compiler & Decompiler**.
+3. Pick a tab: **Animator**, **Model Viewer**, **Compiler & Decompiler** or **Map Decompiler**.
 4. **Settings ▸ Theme** – border / background / panel / text / accent colours, background image,
    background blur, opacity, rounding and UI scale.
 
@@ -107,7 +118,9 @@ New Session fills it in automatically when it can find it.
 | Option | Effect |
 |---|---|
 | `--session <name>` | open a session from `goldenstunstick_files\sessions` |
-| `--tab animator\|viewer\|compiler` | select a tab |
+| `--tab animator\|viewer\|compiler\|mapdecompiler` | select a tab |
+| `--decompile <models/...mdl>` | decompile a model (see [Compiler & Decompiler](docs/CompilerDecompiler.md#command-line)) |
+| `--decompile-map <file.bsp \| maps/name.bsp>` | decompile a map, with `--map-out`, `--map-ref`, `--map-vmf-dir`, `--autofix`, `--ask-fixes`, `--approve-fixes`, `--screenshot` (see [Map Decompiler](docs/MapDecompiler.md#command-line)) |
 | `--model <models/...mdl>` | open a model from the mounted game in the Model Viewer |
 | `--seq <name>` | sequence to play for `--model` |
 | `--qc <file.qc>` | open a QC in the Animator (`--easy-rig` also builds the IK rig) |
@@ -126,10 +139,12 @@ goldenstunstick_files\
 ├─ settings.txt                      theme settings
 └─ sessions\
    └─ <session name>\
-      ├─ session_settings.txt        gameinfo = ... / studiomdl = ...
+      ├─ session_settings.txt        gameinfo = ... / studiomdl = ... / vbsp = ...
+      ├─ map_decompiler.txt          Map Decompiler options
       ├─ animations\                 Animator saves (<qc>_animation_N.txt)
       ├─ logs\                       compileerror_MMDDYYYY.txt
       ├─ decompiled\                 default output for "decompile from game"
+      ├─ decompiled_maps\            default output for maps of the mounted game
       └─ screenshots\                Model Viewer screenshots
 ```
 
@@ -144,6 +159,7 @@ while the program runs (it is checked every few seconds and before every write).
 - [Animator](docs/Animator.md)
 - [Model Viewer](docs/ModelViewer.md)
 - [Compiler & Decompiler](docs/CompilerDecompiler.md)
+- [Map Decompiler](docs/MapDecompiler.md)
 - [File formats & internals](docs/Internals.md)
 
 ## Project layout
@@ -152,9 +168,15 @@ while the program runs (it is checked every few seconds and before every write).
 src/
   main.rs            window setup, embedded icon, command line
   app/               main window, sessions, theme, goldenstunstick_files
-  tabs/              animator.rs, model_viewer.rs, compiler.rs
-  formats/           vpk, keyvalues, vtf, mdl (+vvd/vtx + animation decoder), phy, smd, qc
+  tabs/              animator.rs, model_viewer.rs, compiler.rs, map_decompiler.rs
+  formats/           vpk, keyvalues, vtf, mdl (+vvd/vtx + animation decoder), phy, smd, qc,
+                     bsp (+pakfile zip), vmf
   gamefs.rs          gameinfo.txt search paths (first match wins)
+  mapdecompile.rs    BSP -> VMF
+  mapgeom.rs         plane points vbsp reads back exactly, windings
+  mapref.rs          carrying a reference VMF's editor data over
+  mapverify.rs       map self-check, vbsp recompile and comparison
+  mapfixes.rs        map accuracy fixes
   scene.rs           loaded model: posing, blending, flexes, skinning, materials
   render.rs          OpenGL renderer + orbit camera
   decompile.rs       MDL -> QC/SMD/VTA/VRD

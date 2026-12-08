@@ -16,6 +16,8 @@ message, never a crash.
 | SMD / VTA | `formats/smd.rs` | read and write |
 | DMX | `formats/dmx.rs` | binary encodings 1–5 and KeyValues2 text; DmeModel → skeleton + meshes for the Animator |
 | QC | `formats/qc.rs` | tokenizer with line numbers, `$include`, lint |
+| BSP v19–21 | `formats/bsp.rs` | every lump the map decompiler needs (planes, brushes, sides, faces and their Hammer ids, texinfo, models, displacements, overlays, cubemaps, occluders, areaportals, static props of every game lump version), LZMA-compressed lumps, L4D2's lump order, the pakfile (`formats/zip.rs`) |
+| VMF | `formats/vmf.rs` | read and write; Hammer's `hidden` wrappers |
 
 ## Coordinate systems
 

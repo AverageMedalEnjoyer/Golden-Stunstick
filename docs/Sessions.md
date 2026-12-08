@@ -17,7 +17,12 @@ studiomdl = C:\Program Files (x86)\Steam\steamapps\common\Team Fortress 2\bin\st
 ```
 
 `studiomdl` may be empty: it is only needed to compile (and for the decompiler's recompile
-verification).
+verification). A `vbsp = …` line appears once you pick a vbsp.exe in the Map Decompiler (without
+it, the best build on the computer is used for each map). The Map Decompiler's options are kept
+next to it in `map_decompiler.txt`, with one `vmf_dir = …` line per VMF search folder.
+
+Left 4 Dead-branch games (L4D, L4D2, Portal 2, CS:GO, Alien Swarm) also mount each search path
+folder's `pak01_dir.vpk` when gameinfo.txt lists no `.vpk` files, as those engines do.
 
 ### New Session
 

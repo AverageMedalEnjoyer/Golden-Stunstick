@@ -846,6 +846,8 @@ dependencies = [
  "eframe",
  "glam",
  "image",
+ "lzma-rust2",
+ "miniz_oxide 0.9.1",
  "rfd",
  "rodio",
  "winresource",
@@ -1114,6 +1116,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1c46f3fcd2e888afdb01a07efc071cb21300e07c68d32c3e8b01b5c8cb1fcaa"
 
 [[package]]
 name = "mach2"

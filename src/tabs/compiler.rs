@@ -200,7 +200,7 @@ fn sev_color(s: Severity) -> Color32 {
 }
 
 /// A green circle (a pill for 2+ digits) with a count in it.
-fn count_badge(ui: &mut egui::Ui, n: usize) -> egui::Response {
+pub(crate) fn count_badge(ui: &mut egui::Ui, n: usize) -> egui::Response {
     let ink = Color32::from_rgb(12, 36, 12);
     let galley = ui.painter().layout_no_wrap(n.to_string(), egui::FontId::proportional(11.5), ink);
     let size = egui::vec2((galley.size().x + 9.0).max(18.0), 18.0);
@@ -210,7 +210,7 @@ fn count_badge(ui: &mut egui::Ui, n: usize) -> egui::Response {
     resp
 }
 
-fn log_line_color(l: &str) -> Option<Color32> {
+pub(crate) fn log_line_color(l: &str) -> Option<Color32> {
     let u = l.to_ascii_uppercase();
     if u.contains("ERROR") {
         Some(Color32::from_rgb(255, 110, 110))

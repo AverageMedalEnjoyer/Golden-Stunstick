@@ -255,7 +255,7 @@ pub fn find(orig: &Mdl, orig_ani: Option<&[u8]>, result: Result<&RoundTrip, &Rou
 // studiomdl.exe builds on this computer
 // ---------------------------------------------------------------------------
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
 }
 
@@ -284,6 +284,24 @@ fn quoted(line: &str) -> Vec<String> {
 /// paths inside a `steamapps` folder, e.g. the session's gameinfo.txt and studiomdl.exe).
 /// Source SDK Base 2013 builds come first, then Team Fortress 2's, then the rest.
 pub fn studiomdl_candidates(hints: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = steam_tool_candidates(hints, "studiomdl.exe");
+    let rank = |p: &PathBuf| {
+        let s = p.to_string_lossy().to_ascii_lowercase();
+        if s.contains("source sdk base 2013") {
+            0
+        } else if s.contains("team fortress 2") {
+            1
+        } else {
+            2
+        }
+    };
+    found.sort_by_key(rank);
+    found
+}
+
+/// `bin\<exe>` and `bin\x64\<exe>` of every game in the Steam libraries this computer has
+/// (found through `hints`: paths inside a `steamapps` folder), in folder order.
+pub fn steam_tool_candidates(hints: &[PathBuf], exe: &str) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let push_root = |roots: &mut Vec<PathBuf>, p: PathBuf| {
         if p.is_dir() && !roots.iter().any(|r| same_path(r, &p)) {
@@ -311,24 +329,13 @@ pub fn studiomdl_candidates(hints: &[PathBuf]) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         dirs.sort();
         for d in dirs {
-            for p in [d.join("bin").join("studiomdl.exe"), d.join("bin").join("x64").join("studiomdl.exe")] {
+            for p in [d.join("bin").join(exe), d.join("bin").join("x64").join(exe)] {
                 if p.is_file() && !found.iter().any(|f| same_path(f, &p)) {
                     found.push(p);
                 }
             }
         }
     }
-    let rank = |p: &PathBuf| {
-        let s = p.to_string_lossy().to_ascii_lowercase();
-        if s.contains("source sdk base 2013") {
-            0
-        } else if s.contains("team fortress 2") {
-            1
-        } else {
-            2
-        }
-    };
-    found.sort_by_key(rank);
     found
 }
 

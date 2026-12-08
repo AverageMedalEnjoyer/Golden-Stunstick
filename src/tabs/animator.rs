@@ -196,6 +196,15 @@ pub struct AnimatorTab {
     frame: f32,
     playing: bool,
     last_tick: Option<Instant>,
+    /// keyframe track view: how far it is zoomed in (1 = every frame fits) and the first
+    /// frame shown
+    tl_zoom: f32,
+    tl_start: f32,
+    /// the frame the track last saw (it follows the playhead when something else moves it)
+    tl_last_frame: f32,
+    /// the key held with the left button on the track: its frame now, and where on it it was
+    /// grabbed (in frames)
+    drag_key: Option<(u32, f32)>,
     sel_bone: Option<usize>,
     /// timeline shows only the keys that move the selected bone
     keys_for_bone: bool,
@@ -253,6 +262,10 @@ impl Default for AnimatorTab {
             frame: 0.0,
             playing: false,
             last_tick: None,
+            tl_zoom: 1.0,
+            tl_start: 0.0,
+            tl_last_frame: 0.0,
+            drag_key: None,
             sel_bone: None,
             keys_for_bone: false,
             bone_filter: String::new(),
@@ -968,7 +981,17 @@ impl AnimatorTab {
                     self.frame = *k as f32;
                 }
             }
-            ui.label(format!("Frame {:.0} / {}", self.frame.round(), doc.frames.max(1) - 1));
+            ui.label(format!("Frame {:.0} / {}", self.frame.round(), doc.frames.max(1) - 1))
+                .on_hover_text("On the track below: mouse wheel up zooms in and down zooms out (around the mouse), Shift + wheel pans, and holding the left button on a key moves it.");
+            let last = (doc.frames.max(1) - 1) as f32;
+            if self.tl_zoom > 1.01 && last > 1.0 {
+                let span = (last / self.tl_zoom).max(1.0);
+                ui.label(RichText::new(format!("showing {:.0}-{:.0}", self.tl_start, (self.tl_start + span).min(last))).weak());
+                if ui.small_button("Fit").on_hover_text("Zoom out to every frame").clicked() {
+                    self.tl_zoom = 1.0;
+                    self.tl_start = 0.0;
+                }
+            }
             ui.separator();
             ui.label("FPS");
             changed_doc |= ui.add(egui::DragValue::new(&mut doc.fps).range(1.0..=240.0).speed(0.2)).changed();
@@ -988,41 +1011,123 @@ impl AnimatorTab {
                 };
             }
         });
-        // track with key markers
+        // track with key markers. The mouse wheel zooms it around the mouse (up: in, down:
+        // out) and Shift + wheel pans; a key held with the left button moves along it (green
+        // while held); anywhere else, click or drag to pick the frame
         let max = (doc.frames.max(1) - 1) as f32;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click_and_drag());
+        let inner = (rect.width() - 16.0).max(1.0);
+        let min_span = max.clamp(1.0, 8.0);
+        let mut span = (max / self.tl_zoom.max(1.0)).clamp(min_span, max.max(1.0));
+        if resp.hovered() {
+            let (d, mouse) = ui.input(|i| (i.smooth_scroll_delta, i.pointer.hover_pos()));
+            if d.y != 0.0 && max > min_span {
+                if let Some(m) = mouse {
+                    // the frame under the mouse stays under it
+                    let t = ((m.x - rect.left() - 8.0) / inner).clamp(0.0, 1.0);
+                    let anchor = self.tl_start + t * span;
+                    span = (span * (-d.y * 0.004).exp()).clamp(min_span, max);
+                    self.tl_zoom = max / span;
+                    self.tl_start = anchor - t * span;
+                }
+            }
+            if d.x != 0.0 {
+                self.tl_start -= d.x / inner * span;
+            }
+        }
+        // follow the playhead when playback or the buttons take it out of view
+        if self.frame != self.tl_last_frame && self.drag_key.is_none() && (self.frame < self.tl_start || self.frame > self.tl_start + span) {
+            self.tl_start = if self.playing { self.frame } else { self.frame - span * 0.5 };
+        }
+        self.tl_start = self.tl_start.clamp(0.0, (max - span).max(0.0));
+        let start = self.tl_start;
+        let x_of = |f: f32| rect.left() + 8.0 + inner * if max > 0.0 { (f - start) / span } else { 0.0 };
+        let f_of = |x: f32| start + (x - rect.left() - 8.0) / inner * span;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, Color32::from_black_alpha(150));
-        let x_of = |f: f32| rect.left() + 8.0 + (rect.width() - 16.0) * if max > 0.0 { f / max } else { 0.0 };
-        let step = if max > 300.0 { 50 } else if max > 120.0 { 10 } else { 5 };
-        for f in (0..=max as u32).step_by(step) {
+        // frame numbers at least ~45 pixels apart
+        let px = inner / span;
+        let step = [1u32, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10_000, 20_000, 50_000].into_iter().find(|s| *s as f32 * px >= 45.0).unwrap_or(100_000);
+        let mut f = (start / step as f32).ceil() as u32 * step;
+        while f as f32 <= (start + span).min(max) {
             let x = x_of(f as f32);
             painter.line_segment([egui::pos2(x, rect.bottom() - 8.0), egui::pos2(x, rect.bottom())], egui::Stroke::new(1.0, Color32::GRAY));
             painter.text(egui::pos2(x + 2.0, rect.bottom() - 8.0), egui::Align2::LEFT_BOTTOM, f.to_string(), egui::FontId::proportional(9.0), Color32::GRAY);
+            f += step;
         }
-        for (k, key) in &doc.keys {
-            let x = x_of(*k as f32);
-            if !moves_bone.contains(k) {
+        // grabbing and moving a key
+        let (pointer, pressed, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.primary_down()));
+        let key_at = |p: egui::Pos2| -> Option<u32> {
+            if !rect.contains(p) || p.y > rect.top() + 22.0 {
+                return None;
+            }
+            let lo = f_of(p.x - 7.0).floor().max(0.0) as u32;
+            let hi = f_of(p.x + 7.0).ceil().max(0.0) as u32;
+            let dist = |k: u32| (x_of(k as f32) - p.x).abs();
+            doc.keys.range(lo..=hi).map(|(k, _)| *k).filter(|&k| dist(k) <= 7.0).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))
+        };
+        let was_held = self.drag_key.is_some();
+        if pressed && resp.hovered() {
+            if let Some((p, k)) = pointer.and_then(|p| Some((p, key_at(p)?))) {
+                self.drag_key = Some((k, k as f32 - f_of(p.x)));
+                self.playing = false;
+                self.frame = k as f32;
+            }
+        }
+        if !down {
+            self.drag_key = None;
+        }
+        let mut key_move: Option<(u32, u32)> = None;
+        if let (Some((cur, grab)), Some(p)) = (self.drag_key, pointer) {
+            let target = (f_of(p.x) + grab).round().clamp(0.0, max) as u32;
+            // (it never lands on another key: drag past it to the frames beyond)
+            if target != cur && !doc.keys.contains_key(&target) {
+                key_move = Some((cur, target));
+                self.drag_key = Some((target, grab));
+            }
+        }
+        let held = self.drag_key.map(|d| d.0);
+        if held.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() && pointer.and_then(key_at).is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        let held_color = Color32::from_rgb(80, 220, 90);
+        let lo = start.floor().max(0.0) as u32;
+        let hi = (start + span).ceil() as u32;
+        for (k, key) in doc.keys.range(lo..=hi).chain(key_move.and_then(|(a, _)| doc.keys.get_key_value(&a)).filter(|(a, _)| !(lo..=hi).contains(*a))) {
+            // (the held key is drawn where it is going this frame)
+            let at = match key_move {
+                Some((a, b)) if a == *k => b,
+                _ => *k,
+            };
+            let x = x_of(at as f32);
+            let is_held = held == Some(at);
+            if !moves_bone.contains(k) && !is_held {
                 // a key that leaves the selected bone where it was
                 painter.circle_filled(egui::pos2(x, rect.top() + 11.0), 1.8, Color32::from_gray(110));
                 continue;
             }
-            let c = match key.ease {
-                Ease::Hold => Color32::from_rgb(200, 120, 120),
-                Ease::Linear => Color32::from_rgb(200, 200, 200),
-                _ => Color32::from_rgb(232, 200, 90),
+            let c = if is_held {
+                held_color
+            } else {
+                match key.ease {
+                    Ease::Hold => Color32::from_rgb(200, 120, 120),
+                    Ease::Linear => Color32::from_rgb(200, 200, 200),
+                    _ => Color32::from_rgb(232, 200, 90),
+                }
             };
             painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x, rect.top() + 4.0), egui::pos2(x + 5.0, rect.top() + 11.0), egui::pos2(x, rect.top() + 18.0), egui::pos2(x - 5.0, rect.top() + 11.0)], c, egui::Stroke::NONE));
         }
-        let cx = x_of(self.frame);
+        let cx = x_of(key_move.map(|m| m.1 as f32).unwrap_or(self.frame));
         painter.line_segment([egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())], egui::Stroke::new(2.0, Color32::from_rgb(255, 90, 90)));
-        if resp.dragged() || resp.clicked() {
+        if held.is_none() && !was_held && (resp.dragged() || resp.clicked()) {
             if let Some(p) = resp.interact_pointer_pos() {
-                let t = ((p.x - rect.left() - 8.0) / (rect.width() - 16.0)).clamp(0.0, 1.0);
-                self.frame = (t * max).round();
+                self.frame = f_of(p.x).clamp(0.0, max).round();
                 self.playing = false;
             }
         }
+        self.tl_last_frame = key_move.map(|m| m.1 as f32).unwrap_or(self.frame);
         // key operations
         let f = self.frame.round() as u32;
         let mut new_key = false;
@@ -1089,6 +1194,17 @@ impl AnimatorTab {
                     *p = c;
                 }
             }
+        }
+        if let Some((from, to)) = key_move {
+            // one undo step for the whole drag (the gesture ends when the button is let go)
+            self.begin_edit();
+            if let Some(d) = &mut self.doc {
+                if let Some(k) = d.keys.remove(&from) {
+                    d.keys.insert(to, k);
+                }
+            }
+            self.dirty = true;
+            self.frame = to as f32;
         }
     }
 

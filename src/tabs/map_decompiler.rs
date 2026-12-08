@@ -1,5 +1,5 @@
-//! Map Decompiler tab: Source engine BSP -> Hammer VMF, with the same accuracy report and
-//! automatic / approved fixes as the Compiler & Decompiler tab.
+//! Map Decompiler page of the Compilers & Decompilers tab: Source engine BSP -> Hammer VMF,
+//! with the same accuracy report and automatic / approved fixes as the MDL Decompiler.
 
 use crate::app::Shared;
 use crate::formats::bsp::Bsp;

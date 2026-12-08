@@ -16,13 +16,16 @@ A Source engine modding workbench in a single Windows EXE:
   with filters by name / folder / VPK, sequences, blends and pose parameters, animation event
   sounds (footsteps etc.), bodygroups, skins, LODs, TF2 paints,
   flexes, bones, attachments, hitboxes, physics, bonemerge and a material/VPK report.
-- **Compiler & Decompiler** – a Crowbar-style front end for `studiomdl.exe` with QC pre-checks,
-  short error summaries, suggested fixes and `compileerror_<date>.txt` logs, plus a decompiler that
-  **verifies its own output** by recompiling it and comparing the result with the original model.
-- **Map Decompiler** – BSP → Hammer VMF, in the spirit of BSPSource, with every brush side written
-  so vbsp gets the exact plane back, and the same **Accuracy Report** and automatic / approved
-  fixes: the VMF is compiled again with vbsp and compared with the original BSP. Given a VMF of
-  the map, it also brings back what a BSP cannot hold: func_detail entities, visgroups and groups.
+- **Compilers & Decompilers** – one tab with three pages:
+  - **MDL Compiler** – a Crowbar-style front end for `studiomdl.exe` with QC pre-checks,
+    short error summaries, suggested fixes and `compileerror_<date>.txt` logs.
+  - **MDL Decompiler** – a model decompiler that **verifies its own output** by recompiling it
+    and comparing the result with the original model.
+  - **Map Decompiler** – BSP → Hammer VMF, in the spirit of BSPSource, with every brush side
+    written so vbsp gets the exact plane back, and the same **Accuracy Report** and automatic /
+    approved fixes: the VMF is compiled again with vbsp and compared with the original BSP. Given
+    a VMF of the map, it also brings back what a BSP cannot hold: func_detail entities, visgroups
+    and groups.
 
 Everything the program needs is built into `GoldenStunstick.exe` (icon, fonts, shaders, the C runtime).
 The only thing created at runtime is the `goldenstunstick_files` folder next to the EXE.
@@ -104,7 +107,8 @@ compares (see [docs/MapDecompiler.md](docs/MapDecompiler.md#tests)).
 1. **Files ▸ New Session** – give the session a name, pick the game's `gameinfo.txt` and,
    optionally, `studiomdl.exe`. The tabs stay hidden until a session is open.
 2. **Files ▸ Open Session** – lists every folder in `goldenstunstick_files\sessions\`.
-3. Pick a tab: **Animator**, **Model Viewer**, **Compiler & Decompiler** or **Map Decompiler**.
+3. Pick a tab: **Animator**, **Model Viewer** or **Compilers & Decompilers** (pages **MDL
+   Compiler**, **MDL Decompiler** and **Map Decompiler**).
 4. **Settings ▸ Theme** – border / background / panel / text / accent colours, background image,
    background blur, opacity, rounding and UI scale.
 
@@ -118,8 +122,8 @@ New Session fills it in automatically when it can find it.
 | Option | Effect |
 |---|---|
 | `--session <name>` | open a session from `goldenstunstick_files\sessions` |
-| `--tab animator\|viewer\|compiler\|mapdecompiler` | select a tab |
-| `--decompile <models/...mdl>` | decompile a model (see [Compiler & Decompiler](docs/CompilerDecompiler.md#command-line)) |
+| `--tab animator\|viewer\|compiler\|mdldecompiler\|mapdecompiler` | select a tab (the last three: pages of Compilers & Decompilers) |
+| `--decompile <models/...mdl>` | decompile a model (see [MDL Decompiler](docs/CompilerDecompiler.md#command-line)) |
 | `--decompile-map <file.bsp \| maps/name.bsp>` | decompile a map, with `--map-out`, `--map-ref`, `--map-vmf-dir`, `--autofix`, `--ask-fixes`, `--approve-fixes`, `--screenshot` (see [Map Decompiler](docs/MapDecompiler.md#command-line)) |
 | `--model <models/...mdl>` | open a model from the mounted game in the Model Viewer |
 | `--seq <name>` | sequence to play for `--model` |
@@ -128,6 +132,7 @@ New Session fills it in automatically when it can find it.
 | `--viewer-page <name>` | Model Viewer panel: `render`, `sequence`, `body`, `flexes`, `bones`, `attachments`, `hitboxes`, `physics`, `bonemerge`, `materials`, `info` |
 | `--no-sound` | start the Model Viewer with event sounds off |
 | `--open-session-list` | show the Open Session list on start |
+| `--window-shot <png>` | save the whole window (any tab, e.g. the Animator with its key track) once the game is mounted and everything has loaded, then close |
 
 ---
 
@@ -158,8 +163,8 @@ while the program runs (it is checked every few seconds and before every write).
 - [Sessions, settings & files](docs/Sessions.md)
 - [Animator](docs/Animator.md)
 - [Model Viewer](docs/ModelViewer.md)
-- [Compiler & Decompiler](docs/CompilerDecompiler.md)
-- [Map Decompiler](docs/MapDecompiler.md)
+- Compilers & Decompilers: [MDL Compiler & MDL Decompiler](docs/CompilerDecompiler.md),
+  [Map Decompiler](docs/MapDecompiler.md)
 - [File formats & internals](docs/Internals.md)
 
 ## Project layout
@@ -168,7 +173,8 @@ while the program runs (it is checked every few seconds and before every write).
 src/
   main.rs            window setup, embedded icon, command line
   app/               main window, sessions, theme, goldenstunstick_files
-  tabs/              animator.rs, model_viewer.rs, compiler.rs, map_decompiler.rs
+  tabs/              animator.rs, model_viewer.rs, and the Compilers & Decompilers pages:
+                     compiler.rs (MDL Compiler + MDL Decompiler), map_decompiler.rs
   formats/           vpk, keyvalues, vtf, mdl (+vvd/vtx + animation decoder), phy, smd, qc,
                      bsp (+pakfile zip), vmf
   gamefs.rs          gameinfo.txt search paths (first match wins)

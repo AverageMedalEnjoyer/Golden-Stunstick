@@ -1,10 +1,11 @@
 # Map Decompiler
 
-Turns a compiled Source engine map (`.bsp`) back into a Hammer map (`.vmf`), then proves how
+A page of the **Compilers & Decompilers** tab, next to the MDL Compiler and MDL Decompiler.
+It turns a compiled Source engine map (`.bsp`) back into a Hammer map (`.vmf`), then proves how
 close the VMF is: it checks the VMF against the BSP, compiles it again with `vbsp.exe` and
 compares the new BSP with the original. What it finds that it knows how to repair is fixed
 automatically, or listed for you to approve, the same way as in the
-[Compiler & Decompiler](CompilerDecompiler.md).
+[MDL Decompiler](CompilerDecompiler.md#mdl-decompiler).
 
 ## Using it
 
@@ -144,7 +145,7 @@ What cannot be made identical, and why:
 every suggested fix, and with `--screenshot` saves the window once everything is done, then
 closes. `--map-vmf-dir` can be given more than once; its folders are searched on top of the
 session's saved VMF search folders, for that run only.
-`--tab mapdecompiler` (with `--screenshot`) just opens the tab.
+`--tab mapdecompiler` (with `--screenshot`) just opens the page.
 
 ## Tests
 

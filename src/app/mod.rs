@@ -22,12 +22,20 @@ enum HeaderAction {
     Clear(bool),
 }
 
+/// What the central panel shows. `Compiler` (the MDL Compiler and MDL Decompiler pages) and
+/// `MapDecompiler` are the pages of the one Compilers & Decompilers tab.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Animator,
     ModelViewer,
     Compiler,
     MapDecompiler,
+}
+
+impl Tab {
+    fn compilers(self) -> bool {
+        matches!(self, Tab::Compiler | Tab::MapDecompiler)
+    }
 }
 
 /// State shared with every tab.
@@ -80,10 +88,14 @@ pub struct GoldenStunstick {
     compiler: CompilerTab,
     map_decompiler: MapDecompilerTab,
     animator: AnimatorTab,
+    /// the Compilers & Decompilers page shown last (the tab button goes back to it)
+    compilers_page: Tab,
     last_title: String,
     /// model requested on the command line, opened once the game is mounted
     pending_model: Option<String>,
     pending_seq: Option<String>,
+    /// `--window-shot <png>`: save the whole window once the game is mounted, then close
+    window_shot: Option<(PathBuf, u32)>,
 }
 
 impl GoldenStunstick {
@@ -118,14 +130,17 @@ impl GoldenStunstick {
             compiler: CompilerTab::default(),
             map_decompiler: MapDecompilerTab::default(),
             animator: AnimatorTab::default(),
+            compilers_page: Tab::Compiler,
             last_title: String::new(),
             pending_model: None,
             pending_seq: None,
+            window_shot: None,
         }
     }
 
-    /// Command line: `--session <name>` opens a session, `--tab animator|viewer|compiler|mapdecompiler`
-    /// picks the tab and `--model <models/...mdl>` opens a model in the viewer.
+    /// Command line: `--session <name>` opens a session, `--tab animator|viewer|compiler|
+    /// mdldecompiler|mapdecompiler` picks the tab (the last three: pages of Compilers &
+    /// Decompilers) and `--model <models/...mdl>` opens a model in the viewer.
     /// `--decompile-map <bsp or maps/name.bsp>` (with `--map-out`, `--map-ref`, `--map-vmf-dir`,
     /// `--autofix`, `--ask-fixes`, `--approve-fixes`, `--screenshot`) runs the Map Decompiler.
     pub fn apply_args(&mut self, args: &[String]) {
@@ -139,7 +154,14 @@ impl GoldenStunstick {
         }
         match get("--tab").as_deref() {
             Some("animator") => self.tab = Tab::Animator,
-            Some("compiler") => self.tab = Tab::Compiler,
+            Some("compiler") | Some("mdlcompiler") => {
+                self.tab = Tab::Compiler;
+                self.compiler.page = crate::tabs::compiler::Page::Compile;
+            }
+            Some("mdldecompiler") | Some("decompiler") => {
+                self.tab = Tab::Compiler;
+                self.compiler.page = crate::tabs::compiler::Page::Decompile;
+            }
             Some("viewer") => self.tab = Tab::ModelViewer,
             Some("mapdecompiler") | Some("map") => self.tab = Tab::MapDecompiler,
             _ => {}
@@ -168,6 +190,7 @@ impl GoldenStunstick {
             let vmf_dirs: Vec<PathBuf> = args.windows(2).filter(|w| w[0] == "--map-vmf-dir").map(|w| PathBuf::from(&w[1])).collect();
             self.map_decompiler.cli_decompile(map, get("--map-out").map(PathBuf::from), get("--map-ref").map(PathBuf::from), vmf_dirs, has("--autofix"), has("--ask-fixes"), has("--approve-fixes"), get("--screenshot").map(PathBuf::from));
         }
+        self.window_shot = get("--window-shot").map(|p| (PathBuf::from(p), 0));
         self.pending_model = get("--model");
         self.pending_seq = get("--seq");
         if args.iter().any(|a| a == "--no-sound") {
@@ -368,10 +391,10 @@ impl GoldenStunstick {
         });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            for (t, label) in [(Tab::Animator, "Animator"), (Tab::ModelViewer, "Model Viewer"), (Tab::Compiler, "Compiler & Decompiler"), (Tab::MapDecompiler, "Map Decompiler")] {
-                let sel = self.tab == t;
+            for (t, label) in [(Tab::Animator, "Animator"), (Tab::ModelViewer, "Model Viewer"), (self.compilers_page, "Compilers & Decompilers")] {
+                let sel = self.tab == t || (t.compilers() && self.tab.compilers());
                 let text = if sel { RichText::new(label).strong().color(accent) } else { RichText::new(label) };
-                if ui.add(egui::Button::selectable(sel, text).min_size(egui::vec2(150.0, 26.0))).clicked() {
+                if ui.add(egui::Button::selectable(sel, text).min_size(egui::vec2(150.0, 26.0))).clicked() && !sel {
                     self.tab = t;
                 }
             }
@@ -645,7 +668,7 @@ impl GoldenStunstick {
             ui.heading(RichText::new("Golden Stunstick").size(30.0).color(self.shared.theme.accent));
             ui.label("Source engine modding workbench");
             ui.add_space(16.0);
-            ui.label("Start with Files > New Session (or Open Session) to unlock the Animator, Model Viewer, Compiler & Decompiler and Map Decompiler.");
+            ui.label("Start with Files > New Session (or Open Session) to unlock the Animator, Model Viewer and Compilers & Decompilers (MDL Compiler, MDL Decompiler, Map Decompiler).");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
@@ -656,6 +679,44 @@ impl GoldenStunstick {
                     self.open_session = Some(self.shared.files.list_sessions());
                 }
             });
+        });
+    }
+
+    /// `--window-shot <png>`: about 90 frames after the game is mounted (so a QC, an imported
+    /// SMD or a model has loaded), save the whole window, whatever tab is open, and close.
+    fn window_shot_tick(&mut self, ctx: &egui::Context) {
+        let Some((path, frames)) = &mut self.window_shot else { return };
+        if self.mounting.is_none() {
+            *frames += 1;
+        }
+        ctx.request_repaint();
+        if *frames == 90 {
+            let path = path.clone();
+            let c = ctx.clone();
+            ctx.request_screenshot(move |img| {
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                if let Err(e) = image::save_buffer(&path, &bytes, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8) {
+                    eprintln!("screenshot: {e}");
+                }
+                c.send_viewport_cmd(egui::ViewportCommand::Close);
+                c.request_repaint();
+            });
+        }
+    }
+
+    /// The pages of the Compilers & Decompilers tab.
+    fn compilers_pages(&mut self, ui: &mut egui::Ui) {
+        use crate::tabs::compiler::Page;
+        ui.horizontal(|ui| {
+            for (tab, page, label) in [(Tab::Compiler, Some(Page::Compile), "MDL Compiler"), (Tab::Compiler, Some(Page::Decompile), "MDL Decompiler"), (Tab::MapDecompiler, None, "Map Decompiler")] {
+                let sel = self.tab == tab && page.is_none_or(|p| p == self.compiler.page);
+                if ui.selectable_label(sel, RichText::new(label).strong()).clicked() {
+                    self.tab = tab;
+                    if let Some(p) = page {
+                        self.compiler.page = p;
+                    }
+                }
+            }
         });
     }
 }
@@ -699,14 +760,23 @@ impl eframe::App for GoldenStunstick {
             }
             match self.tab {
                 Tab::ModelViewer => self.viewer.ui(ui, &mut self.shared),
-                Tab::Compiler => self.compiler.ui(ui, &mut self.shared),
-                Tab::MapDecompiler => self.map_decompiler.ui(ui, &mut self.shared),
+                Tab::Compiler | Tab::MapDecompiler => {
+                    self.compilers_pages(ui);
+                    ui.separator();
+                    self.compilers_page = self.tab;
+                    if self.tab == Tab::Compiler {
+                        self.compiler.ui(ui, &mut self.shared);
+                    } else {
+                        self.map_decompiler.ui(ui, &mut self.shared);
+                    }
+                }
                 Tab::Animator => self.animator.ui(ui, &mut self.shared),
             }
         });
 
         self.dialogs(&ctx);
         self.notices(&ctx);
+        self.window_shot_tick(&ctx);
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {

@@ -1,6 +1,9 @@
-# Compiler & Decompiler
+# Compilers & Decompilers: MDL Compiler and MDL Decompiler
 
-## Compile
+The **Compilers & Decompilers** tab has three pages: **MDL Compiler** and **MDL Decompiler**
+(this page) and the [Map Decompiler](MapDecompiler.md).
+
+## MDL Compiler
 
 Runs the session's `studiomdl.exe` with `-game <folder> -nop4` on the input, which is a QC file or
 every QC in a folder (optionally including sub-folders); **Browse…** picks either. studiomdl's
@@ -55,7 +58,7 @@ using the computer's current date (e.g. `compileerror_11222026.txt` for 22 Nov 2
 has a header with the time, QC, studiomdl and game paths, the short summary with fixes, and the
 full studiomdl output. Several failures on the same day are appended to the same file.
 
-## Decompile
+## MDL Decompiler
 
 Sources: an MDL file, a folder of MDLs (each model goes into its own sub-folder), or a model
 picked from the mounted game. Output (per model):

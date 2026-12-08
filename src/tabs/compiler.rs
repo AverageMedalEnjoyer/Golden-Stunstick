@@ -1,5 +1,5 @@
-//! Compiler & Decompiler tab (a Crowbar-style front end for studiomdl plus
-//! Golden Stunstick's own verified decompiler).
+//! MDL Compiler and MDL Decompiler pages of the Compilers & Decompilers tab (a Crowbar-style
+//! front end for studiomdl plus Golden Stunstick's own verified decompiler).
 
 use crate::app::Shared;
 use crate::compile::{self, CompileJob, CompileMsg};
@@ -11,8 +11,10 @@ use eframe::egui::{self, Color32, RichText};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 
-#[derive(PartialEq, Eq, Clone, Copy, Default)]
-enum Page {
+/// Which page of the tab is shown: the MDL Compiler or the MDL Decompiler (the app draws
+/// the page buttons, next to the Map Decompiler's).
+#[derive(PartialEq, Eq, Clone, Copy, Default, Debug)]
+pub enum Page {
     #[default]
     Compile,
     Decompile,
@@ -60,7 +62,7 @@ enum DecompPanel {
 }
 
 pub struct CompilerTab {
-    page: Page,
+    pub(crate) page: Page,
     // compile
     qc_path: String,
     batch_folder: bool,
@@ -296,11 +298,6 @@ impl CompilerTab {
     pub fn ui(&mut self, ui: &mut egui::Ui, sh: &mut Shared) {
         self.poll(sh, ui.ctx());
         self.cli_tick(ui, sh);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.page, Page::Compile, RichText::new("Compile").strong());
-            ui.selectable_value(&mut self.page, Page::Decompile, RichText::new("Decompile").strong());
-        });
-        ui.separator();
         match self.page {
             Page::Compile => self.compile_ui(ui, sh),
             Page::Decompile => self.decompile_ui(ui, sh),

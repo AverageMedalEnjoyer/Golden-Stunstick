@@ -1,7 +1,7 @@
 # Animator
 
 The Animator animates the skeleton of a model described by a `.qc` file – typically a model you
-decompiled with the Compiler & Decompiler tab, or your own source files.
+decompiled with the MDL Decompiler (Compilers & Decompilers tab), or your own source files.
 
 ## Opening a QC
 
@@ -130,6 +130,11 @@ on whatever they were holding.
 - Editing a bone on a frame without a key **creates a key** from the current interpolated pose
   (auto-key). **Set key (K)** does the same without editing.
 - **Delete key** (Del), **Copy pose** / **Paste pose**, **< key** / **key >** jump between keys.
+- The key track: click or drag to pick a frame. **Mouse wheel** over it zooms in (up) and out
+  (down) around the mouse, for imported SMDs with a key on every frame; **Shift + wheel** pans,
+  the view follows the playhead during playback and **Fit** shows every frame again. **Hold
+  the left button on a key** to move it left or right: it turns green while held and stays where
+  you let go (it never lands on another key; drag past it to go beyond). One undo step per move.
 - **Frames** and **FPS** set the animation length; **Loop** makes the last key blend back into the
   first over the remaining frames.
 - Each key has a **transition** to the next key:

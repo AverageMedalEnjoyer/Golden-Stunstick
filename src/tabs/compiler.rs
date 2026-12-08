@@ -3,7 +3,8 @@
 
 use crate::app::Shared;
 use crate::compile::{self, CompileJob, CompileMsg};
-use crate::decompile::{self, DecompileInput, DecompileOptions};
+use crate::decompile::{self, DecompileOptions};
+use crate::fixes::{self, Fix, FixJob, Source};
 use crate::formats::qc::{self, Issue, Severity};
 use crate::verify::Check;
 use eframe::egui::{self, Color32, RichText};
@@ -39,8 +40,23 @@ enum DecompSource {
 
 enum DecompMsg {
     Log(String),
+    /// a model's accuracy report (replaces an earlier one of the same model)
     Checks(String, Vec<Check>),
+    /// a model whose verification suggested fixes ("Ask before making fixes")
+    FixJob(Box<FixJob>),
+    /// approved fixes were applied: the model's updated state and the fixes found afterwards
+    FixesApplied(Box<FixJob>, Vec<Fix>),
+    /// a fix switched to another studiomdl.exe: use it for the session too
+    UseStudiomdl(PathBuf),
     Done { files: usize },
+}
+
+/// Right-hand panel of the Decompile page.
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+enum DecompPanel {
+    #[default]
+    Report,
+    Fixes,
 }
 
 pub struct CompilerTab {
@@ -80,11 +96,36 @@ pub struct CompilerTab {
     d_out: String,
     d_opts: DecompileOptions,
     d_verify: bool,
+    /// repair the differences the verification finds
+    d_autofix: bool,
+    /// ...but list them under "Suggested fixes" for approval first
+    d_ask_fixes: bool,
     d_log: Vec<String>,
     d_checks: Vec<(String, Vec<Check>)>,
     d_running: Option<Receiver<DecompMsg>>,
     d_last_out: Option<PathBuf>,
+    /// models with fixes waiting for approval (or approved and queued)
+    d_fix_jobs: Vec<FixJob>,
+    /// approved fixes not applied yet: (model name, fix)
+    d_fix_queue: Vec<(String, Fix)>,
+    /// worker applying approved fixes and verifying again
+    d_fix_running: Option<Receiver<DecompMsg>>,
+    d_panel: DecompPanel,
     model_list: Option<Vec<String>>,
+    cli: Option<CliDecompile>,
+}
+
+/// `--decompile <models/...mdl>` from the command line (see [`CompilerTab::cli_decompile`]).
+struct CliDecompile {
+    model: String,
+    /// `--decompile-out <folder>` (default: the session's `decompiled` folder)
+    out: Option<PathBuf>,
+    approve: bool,
+    shot: Option<PathBuf>,
+    started: bool,
+    approved: bool,
+    idle_frames: u32,
+    requested: bool,
 }
 
 impl Default for CompilerTab {
@@ -124,11 +165,18 @@ impl Default for CompilerTab {
             d_out: String::new(),
             d_opts: DecompileOptions::default(),
             d_verify: true,
+            d_autofix: false,
+            d_ask_fixes: false,
             d_log: Vec::new(),
             d_checks: Vec::new(),
             d_running: None,
             d_last_out: None,
+            d_fix_jobs: Vec::new(),
+            d_fix_queue: Vec::new(),
+            d_fix_running: None,
+            d_panel: DecompPanel::Report,
             model_list: None,
+            cli: None,
         }
     }
 }
@@ -149,6 +197,17 @@ fn sev_color(s: Severity) -> Color32 {
         Severity::Warning => Color32::from_rgb(240, 200, 90),
         Severity::Info => Color32::from_rgb(150, 190, 255),
     }
+}
+
+/// A green circle (a pill for 2+ digits) with a count in it.
+fn count_badge(ui: &mut egui::Ui, n: usize) -> egui::Response {
+    let ink = Color32::from_rgb(12, 36, 12);
+    let galley = ui.painter().layout_no_wrap(n.to_string(), egui::FontId::proportional(11.5), ink);
+    let size = egui::vec2((galley.size().x + 9.0).max(18.0), 18.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 9.0, Color32::from_rgb(96, 205, 96));
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, ink);
+    resp
 }
 
 fn log_line_color(l: &str) -> Option<Color32> {
@@ -180,8 +239,63 @@ fn find_qcs(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
 }
 
 impl CompilerTab {
+    /// Command line: decompile a model of the mounted game (into the session's `decompiled`
+    /// folder) with `--autofix` / `--ask-fixes`; `--approve-fixes` approves every suggested fix;
+    /// `--screenshot <png>` saves the window once everything is done, then closes the app.
+    pub fn cli_decompile(&mut self, model: String, out: Option<PathBuf>, autofix: bool, ask: bool, approve: bool, shot: Option<PathBuf>) {
+        self.page = Page::Decompile;
+        self.d_source = DecompSource::Game;
+        self.d_autofix = autofix;
+        self.d_ask_fixes = autofix && ask;
+        self.cli = Some(CliDecompile { model, out, approve, shot, started: false, approved: false, idle_frames: 0, requested: false });
+    }
+
+    fn cli_tick(&mut self, ui: &egui::Ui, sh: &mut Shared) {
+        let Some(c) = &mut self.cli else { return };
+        ui.ctx().request_repaint();
+        if !c.started {
+            if let (Some(_), Some(s)) = (&sh.fs, &sh.session) {
+                c.started = true;
+                self.d_game_model = Some(c.model.clone());
+                self.d_out = c.out.clone().unwrap_or_else(|| s.dir.join("decompiled").join(c.model.trim_end_matches(".mdl"))).display().to_string();
+                self.d_game_filter = Path::new(&c.model).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                self.start_decompile(sh);
+            }
+            return;
+        }
+        let Some(c) = &mut self.cli else { return };
+        if self.d_running.is_some() || self.d_fix_running.is_some() || !self.d_fix_queue.is_empty() {
+            c.idle_frames = 0;
+            return;
+        }
+        if c.approve && !c.approved {
+            c.approved = true;
+            for job in &mut self.d_fix_jobs {
+                for fix in job.pending.drain(..) {
+                    self.d_fix_queue.push((job.name.clone(), fix));
+                }
+            }
+            return;
+        }
+        c.idle_frames += 1;
+        let Some(path) = c.shot.clone() else { return };
+        if c.idle_frames == 20 && !c.requested {
+            c.requested = true;
+            let ctx = ui.ctx().clone();
+            ui.ctx().request_screenshot(move |img| {
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                if let Err(e) = image::save_buffer(&path, &bytes, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8) {
+                    eprintln!("screenshot: {e}");
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            });
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, sh: &mut Shared) {
         self.poll(sh, ui.ctx());
+        self.cli_tick(ui, sh);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.page, Page::Compile, RichText::new("Compile").strong());
             ui.selectable_value(&mut self.page, Page::Decompile, RichText::new("Decompile").strong());
@@ -239,24 +353,129 @@ impl CompilerTab {
         }
 
         // decompile messages
-        let mut d_done = false;
-        if let Some(rx) = &self.d_running {
+        let mut msgs = Vec::new();
+        for rx in [&self.d_running, &self.d_fix_running].into_iter().flatten() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
             while let Ok(m) = rx.try_recv() {
-                match m {
-                    DecompMsg::Log(l) => self.d_log.push(l),
-                    DecompMsg::Checks(name, c) => self.d_checks.push((name, c)),
-                    DecompMsg::Done { files } => {
-                        self.d_log.push(format!("=== finished: {files} model(s) processed ==="));
-                        d_done = true;
+                msgs.push(m);
+            }
+        }
+        for m in msgs {
+            self.handle_decomp_msg(m, sh);
+        }
+        // approved fixes: one model at a time
+        if self.d_fix_running.is_none() && self.d_running.is_none() && !self.d_fix_queue.is_empty() {
+            self.start_fix_worker(sh);
+        }
+    }
+
+    fn handle_decomp_msg(&mut self, m: DecompMsg, sh: &mut Shared) {
+        match m {
+            DecompMsg::Log(l) => self.d_log.push(l),
+            DecompMsg::Checks(name, c) => match self.d_checks.iter_mut().find(|(n, _)| *n == name) {
+                Some(slot) => slot.1 = c,
+                None => self.d_checks.push((name, c)),
+            },
+            DecompMsg::FixJob(job) => {
+                self.d_fix_jobs.retain(|j| j.name != job.name);
+                self.d_fix_jobs.push(*job);
+            }
+            DecompMsg::FixesApplied(done, found) => {
+                self.d_fix_running = None;
+                let name = done.name.clone();
+                let still_queued = self.d_fix_queue.iter().any(|(n, _)| *n == name);
+                match self.d_fix_jobs.iter_mut().find(|j| j.name == done.name) {
+                    // decisions made while the worker ran are kept
+                    Some(job) => {
+                        job.opts = done.opts.clone();
+                        job.report = done.report.clone();
+                        job.studiomdl = done.studiomdl.clone();
+                        job.applied = done.applied.clone();
+                        for t in &done.declined {
+                            if !job.declined.contains(t) {
+                                job.declined.push(*t);
+                            }
+                        }
+                        for f in found {
+                            if job.is_new(&f) {
+                                job.pending.push(f);
+                            }
+                        }
+                    }
+                    None => {
+                        let mut job = *done;
+                        job.pending = found;
+                        self.d_fix_jobs.push(job);
+                    }
+                }
+                let n = self.d_fix_jobs.iter().find(|j| j.name == name).map(|j| j.pending.len()).unwrap_or(0);
+                if n > 0 {
+                    self.d_log.push(format!("{n} more suggested fix(es) for {name}: see Suggested fixes"));
+                }
+                if n == 0 && !still_queued {
+                    self.d_fix_jobs.retain(|j| j.name != name);
+                }
+                sh.notify(format!("Fixes applied to {name}"));
+            }
+            DecompMsg::UseStudiomdl(p) => {
+                if let Some(s) = &mut sh.session {
+                    if s.studiomdl.as_deref().is_none_or(|cur| !cur.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+                        s.set_studiomdl(p.clone());
+                        match s.save() {
+                            Ok(()) => sh.notify(format!("This session now uses {}", p.display())),
+                            Err(e) => sh.error(format!("Could not save the session settings: {e}")),
+                        }
                     }
                 }
             }
+            DecompMsg::Done { files } => {
+                self.d_running = None;
+                self.d_log.push(format!("=== finished: {files} model(s) processed ==="));
+                let pending: usize = self.d_fix_jobs.iter().map(|j| j.pending.len()).sum();
+                if pending > 0 {
+                    self.d_panel = DecompPanel::Fixes;
+                    sh.notify(format!("Decompile finished: {pending} suggested fix(es) to approve or deny"));
+                } else {
+                    sh.notify("Decompile finished");
+                }
+            }
         }
-        if d_done {
-            self.d_running = None;
-            sh.notify("Decompile finished");
-        }
+    }
+
+    /// Apply the approved fixes of the first queued model in the background, then verify again.
+    fn start_fix_worker(&mut self, sh: &Shared) {
+        let Some(name) = self.d_fix_queue.first().map(|(n, _)| n.clone()) else { return };
+        let approved: Vec<Fix> = self.d_fix_queue.iter().filter(|(n, _)| *n == name).map(|(_, f)| f.clone()).collect();
+        self.d_fix_queue.retain(|(n, _)| *n != name);
+        let Some(mut job) = self.d_fix_jobs.iter().find(|j| j.name == name).cloned() else { return };
+        let fs = sh.fs.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.d_fix_running = Some(rx);
+        self.d_log.push(format!("=== applying {} fix(es) to {name} ===", approved.len()));
+        std::thread::spawn(move || {
+            let tx2 = tx.clone();
+            let mut log = move |s: String| {
+                let _ = tx2.send(DecompMsg::Log(s));
+            };
+            let before = job.studiomdl.clone();
+            let found = match job.source.load(fs.as_deref()) {
+                Ok(input) => {
+                    let (checks, found) = fixes::apply_approved(&mut job, &input, fs.as_deref(), approved, &mut log);
+                    let _ = tx.send(DecompMsg::Checks(job.name.clone(), checks));
+                    found
+                }
+                Err(e) => {
+                    log(format!("ERROR: {e}"));
+                    Vec::new()
+                }
+            };
+            if job.studiomdl != before {
+                if let Some(p) = &job.studiomdl {
+                    let _ = tx.send(DecompMsg::UseStudiomdl(p.clone()));
+                }
+            }
+            let _ = tx.send(DecompMsg::FixesApplied(Box::new(job), found));
+        });
     }
 
     fn job_for(&self, qc: &Path, sh: &Shared) -> CompileJob {
@@ -660,7 +879,7 @@ impl CompilerTab {
     }
 
     fn decompile_ui(&mut self, ui: &mut egui::Ui, sh: &mut Shared) {
-        let busy = self.d_running.is_some();
+        let busy = self.d_running.is_some() || self.d_fix_running.is_some();
         ui.horizontal(|ui| {
             ui.label("Source:");
             ui.selectable_value(&mut self.d_source, DecompSource::DiskFile, "MDL file");
@@ -754,9 +973,27 @@ impl CompilerTab {
             ui.vertical(|ui| {
                 ui.checkbox(&mut self.d_verify, "Verify by recompiling with studiomdl and comparing with the original (recommended)");
                 ui.label(RichText::new("Every decompile also re-reads its own SMDs and compares them with the MDL frame by frame.").small().weak());
+                // each option needs the one above it: turning one off turns off the ones below
+                if !self.d_verify {
+                    self.d_autofix = false;
+                }
+                if !self.d_autofix {
+                    self.d_ask_fixes = false;
+                }
+                ui.add_enabled(self.d_verify, egui::Checkbox::new(&mut self.d_autofix, "Automatically fix differences"))
+                    .on_hover_text("When the comparison finds a difference Golden Stunstick knows how to repair (half-float rounding of animation data, bones studiomdl removed, skipped hitboxes, a studiomdl.exe that writes the wrong MDL version), the decompiled files are fixed and verified again.")
+                    .on_disabled_hover_text("Needs \"Verify by recompiling\": the fixes come from that comparison.");
+                ui.indent("ask_fixes", |ui| {
+                    ui.add_enabled(self.d_autofix, egui::Checkbox::new(&mut self.d_ask_fixes, "Ask before making fixes"))
+                        .on_hover_text("List the fixes under \"Suggested fixes\" next to the accuracy report, to approve or deny each one, instead of applying them right away.")
+                        .on_disabled_hover_text("Turn on \"Automatically fix differences\" first.");
+                });
             });
             ui.end_row();
         });
+        if !self.d_autofix {
+            self.d_ask_fixes = false;
+        }
         ui.horizontal(|ui| {
             if ui.add_enabled(!busy, egui::Button::new(RichText::new("Decompile").strong()).min_size(egui::vec2(110.0, 28.0))).clicked() {
                 self.start_decompile(sh);
@@ -792,7 +1029,26 @@ impl CompilerTab {
             });
             ui.separator();
             ui.vertical(|ui| {
-                ui.label(RichText::new("Accuracy report").strong());
+                let pending: usize = self.d_fix_jobs.iter().map(|j| j.pending.len()).sum();
+                ui.horizontal(|ui| {
+                    if pending == 0 {
+                        // nothing to decide: "Suggested fixes" is hidden
+                        self.d_panel = DecompPanel::Report;
+                        ui.label(RichText::new("Accuracy report").strong());
+                    } else {
+                        ui.selectable_value(&mut self.d_panel, DecompPanel::Report, RichText::new("Accuracy report").strong());
+                        ui.selectable_value(&mut self.d_panel, DecompPanel::Fixes, RichText::new("Suggested fixes").strong());
+                        count_badge(ui, pending).on_hover_text(format!("{pending} fix(es) waiting to be approved or denied"));
+                    }
+                    if self.d_fix_running.is_some() {
+                        ui.spinner();
+                        ui.label(RichText::new("Applying fixes and verifying again...").weak());
+                    }
+                });
+                if self.d_panel == DecompPanel::Fixes {
+                    self.fixes_ui(ui, avail.y - 40.0);
+                    return;
+                }
                 egui::ScrollArea::vertical().id_salt("decomp_checks").auto_shrink([false, false]).max_height(avail.y - 40.0).show(ui, |ui| {
                     if self.d_checks.is_empty() {
                         ui.label(RichText::new("Run a decompile to see the verification results.").weak());
@@ -818,9 +1074,97 @@ impl CompilerTab {
         });
     }
 
+    /// "Suggested fixes": approve or deny each fix the verification found.
+    fn fixes_ui(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        enum Decision {
+            Approve(usize, usize),
+            Deny(usize, usize),
+            ApproveAll(usize),
+            DenyAll(usize),
+        }
+        let mut decisions = Vec::new();
+        egui::ScrollArea::vertical().id_salt("decomp_fixes").auto_shrink([false, false]).max_height(max_h).show(ui, |ui| {
+            ui.label(RichText::new("Approved fixes are applied to the decompiled files, which are then recompiled and compared again.").small().weak());
+            for (ji, job) in self.d_fix_jobs.iter().enumerate() {
+                let queued: Vec<&Fix> = self.d_fix_queue.iter().filter(|(n, _)| *n == job.name).map(|(_, f)| f).collect();
+                if job.pending.is_empty() && queued.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&job.name).strong());
+                    if job.pending.len() > 1 {
+                        if ui.small_button("Approve all").clicked() {
+                            decisions.push(Decision::ApproveAll(ji));
+                        }
+                        if ui.small_button("Deny all").clicked() {
+                            decisions.push(Decision::DenyAll(ji));
+                        }
+                    }
+                });
+                for (fi, fix) in job.pending.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&fix.title).strong().color(Color32::from_rgb(130, 220, 130)));
+                            ui.label(RichText::new(format!("({})", fix.category)).weak());
+                        });
+                        ui.label(&fix.detail);
+                        ui.horizontal(|ui| {
+                            if ui.button("Approve").clicked() {
+                                decisions.push(Decision::Approve(ji, fi));
+                            }
+                            if ui.button("Deny").clicked() {
+                                decisions.push(Decision::Deny(ji, fi));
+                            }
+                        });
+                    });
+                }
+                for f in queued {
+                    ui.label(RichText::new(format!("Approved, waiting to be applied: {}", f.title)).weak());
+                }
+            }
+        });
+        for d in decisions.into_iter().rev() {
+            match d {
+                Decision::Approve(ji, fi) => {
+                    let job = &mut self.d_fix_jobs[ji];
+                    let fix = job.pending.remove(fi);
+                    self.d_fix_queue.push((job.name.clone(), fix));
+                }
+                Decision::Deny(ji, fi) => {
+                    let job = &mut self.d_fix_jobs[ji];
+                    let fix = job.pending.remove(fi);
+                    job.declined.push(fix.kind.tag());
+                    self.d_log.push(format!("Denied fix for {}: {}", job.name, fix.title));
+                }
+                Decision::ApproveAll(ji) => {
+                    let job = &mut self.d_fix_jobs[ji];
+                    for fix in job.pending.drain(..) {
+                        self.d_fix_queue.push((job.name.clone(), fix));
+                    }
+                }
+                Decision::DenyAll(ji) => {
+                    let job = &mut self.d_fix_jobs[ji];
+                    for fix in job.pending.drain(..) {
+                        job.declined.push(fix.kind.tag());
+                        self.d_log.push(format!("Denied fix for {}: {}", job.name, fix.title));
+                    }
+                }
+            }
+        }
+        // models with nothing left to decide or apply
+        let queue = &self.d_fix_queue;
+        let running = self.d_fix_running.is_some();
+        self.d_fix_jobs.retain(|j| !j.pending.is_empty() || queue.iter().any(|(n, _)| *n == j.name) || running);
+    }
+
     fn start_decompile(&mut self, sh: &mut Shared) {
         self.d_log.clear();
         self.d_checks.clear();
+        self.d_fix_jobs.clear();
+        self.d_fix_queue.clear();
+        self.d_panel = DecompPanel::Report;
         let out_root = PathBuf::from(self.d_out.trim().trim_matches('"'));
         if self.d_out.trim().is_empty() {
             sh.error("Choose an output folder");
@@ -874,10 +1218,12 @@ impl CompilerTab {
         let multi = items.len() > 1;
         let opts = self.d_opts.clone();
         let verify = self.d_verify;
+        let (autofix, ask) = (self.d_verify && self.d_autofix, self.d_verify && self.d_autofix && self.d_ask_fixes);
         let studiomdl = sh.session.as_ref().and_then(|s| s.studiomdl.clone()).filter(|p| p.is_file());
         if verify && studiomdl.is_none() {
             self.d_log.push("NOTE: no studiomdl.exe in this session, so the recompile comparison is skipped (the SMD self-check still runs).".into());
         }
+        let gameinfo = sh.session.as_ref().map(|s| s.gameinfo.clone());
         let fs = sh.fs.clone();
         let (tx, rx): (Sender<DecompMsg>, Receiver<DecompMsg>) = std::sync::mpsc::channel();
         self.d_running = Some(rx);
@@ -885,11 +1231,11 @@ impl CompilerTab {
         std::thread::spawn(move || {
             let mut n = 0;
             for it in items {
-                let (input, label) = match it {
-                    Item::Disk(p) => (DecompileInput::from_disk(&p), p.display().to_string()),
-                    Item::Game(g) => (fs.as_deref().ok_or_else(|| "game not mounted".to_string()).and_then(|f| DecompileInput::from_gamefs(f, &g)), g),
+                let (source, label) = match it {
+                    Item::Disk(p) => (Source::Disk(p.clone()), p.display().to_string()),
+                    Item::Game(g) => (Source::Game(g.clone()), g),
                 };
-                let input = match input {
+                let input = match source.load(fs.as_deref()) {
                     Ok(i) => i,
                     Err(e) => {
                         let _ = tx.send(DecompMsg::Log(format!("ERROR: {label}: {e}")));
@@ -904,21 +1250,39 @@ impl CompilerTab {
                 };
                 match decompile::decompile(&input, &out, &opts, &mut log) {
                     Ok(report) => {
-                        let mdl = crate::formats::mdl::Mdl::parse(input.mdl.clone());
-                        let mut checks = Vec::new();
-                        if let Ok(mdl) = &mdl {
-                            checks.extend(crate::verify::self_check(mdl, input.ani.as_deref(), input.vvd.as_deref(), input.vtx.as_deref(), &report, &out));
-                        }
-                        if verify {
-                            if let (Some(sm), Some(qc)) = (&studiomdl, &report.qc_path) {
-                                log("Verifying: recompiling the decompiled QC with studiomdl...".into());
-                                match crate::verify::roundtrip(&input, qc, sm, fs.as_deref(), &out.join("_gs_verify"), &mut log) {
-                                    Ok(c) => checks.extend(c),
-                                    Err(e) => checks.push(Check { category: "Recompile".into(), ok: false, detail: e }),
-                                }
-                                let _ = std::fs::remove_dir_all(out.join("_gs_verify"));
+                        let mut job = FixJob {
+                            name: input.stem.clone(),
+                            source,
+                            out: out.clone(),
+                            opts: opts.clone(),
+                            studiomdl: if verify { studiomdl.clone() } else { None },
+                            report,
+                            gameinfo: gameinfo.clone(),
+                            applied: Vec::new(),
+                            declined: Vec::new(),
+                            pending: Vec::new(),
+                        };
+                        let checks = if autofix && !ask {
+                            // fix before the output is final, then report the fixed decompile
+                            let checks = fixes::auto_fix(&mut job, &input, fs.as_deref(), &mut log);
+                            if !job.applied.is_empty() {
+                                log(format!("Applied {} fix(es): {}", job.applied.len(), job.applied.iter().map(|f| f.title.clone()).collect::<Vec<_>>().join("; ")));
                             }
-                        }
+                            if job.studiomdl != studiomdl && verify {
+                                if let Some(p) = &job.studiomdl {
+                                    let _ = tx.send(DecompMsg::UseStudiomdl(p.clone()));
+                                }
+                            }
+                            checks
+                        } else {
+                            let (checks, found) = fixes::verify(&job, &input, fs.as_deref(), autofix, &mut log);
+                            if !found.is_empty() {
+                                log(format!("{} suggested fix(es): approve or deny them under Suggested fixes", found.len()));
+                                job.pending = found;
+                                let _ = tx.send(DecompMsg::FixJob(Box::new(job)));
+                            }
+                            checks
+                        };
                         let _ = tx.send(DecompMsg::Checks(input.stem.clone(), checks));
                     }
                     Err(e) => {

@@ -73,6 +73,31 @@ fn roundtrip(model: &str) -> bool {
     all
 }
 
+/// TF2's scout_animations.mdl: delta layers with root motion (the double jumps) and bones
+/// parked hundreds of units away (half-float rounding) must come back exact once the
+/// suggested fixes are applied.
+#[test]
+#[ignore = "slow: runs studiomdl several times; use cargo test -- --ignored"]
+fn autofix_scout_animations() {
+    use golden_stunstick::fixes::{self, FixJob, Source};
+    let Some((gameinfo, studiomdl)) = game_and_studiomdl() else { return };
+    let fs = GameFs::mount(&gameinfo, None).unwrap();
+    let source = Source::Game("models/player/scout_animations.mdl".into());
+    let input = source.load(Some(&fs)).unwrap();
+    let out = std::env::temp_dir().join("gs_roundtrip").join("autofix_scout_animations");
+    let _ = std::fs::remove_dir_all(&out);
+    let mut log = |s: String| println!("  {s}");
+    let opts = DecompileOptions::default();
+    let report = decompile(&input, &out, &opts, &mut log).expect("decompile");
+    let mut job = FixJob { name: input.stem.clone(), source, out, opts, studiomdl: Some(studiomdl), report, gameinfo: Some(gameinfo), applied: vec![], declined: vec![], pending: vec![] };
+    let checks = fixes::auto_fix(&mut job, &input, Some(&fs), &mut log);
+    for c in &checks {
+        println!("  [{}] {}: {}", if c.ok { "OK" } else { "FAIL" }, c.category, c.detail);
+    }
+    assert!(checks.iter().all(|c| c.ok), "every check passes after the fixes");
+    assert!(!checks.iter().find(|c| c.category == "Animation data").unwrap().detail.contains("split the same root motion differently"), "delta layers keep their root motion");
+}
+
 #[test]
 #[ignore = "slow: runs studiomdl; use cargo test -- --ignored"]
 fn roundtrip_models() {

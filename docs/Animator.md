@@ -16,9 +16,17 @@ decompiled with the Compiler & Decompiler tab, or your own source files.
 - **Textures** – SMD material names are looked up through the QC's `$cdmaterials` in the
   session's mounted game (first search path wins), via VMT `$basetexture` (including `patch`
   materials) to the VTF.
+- **Eyes** – a QC `eyeball` whose material uses the `EyeRefract` or `Eyes` shader gets its iris
+  (`$iris`) projected onto the eyeball the way the engine does it, sized by the eyeball's iris
+  size and the shader's `$dilation`. The eyes look straight ahead across the body's up direction,
+  so Y-up rigs such as TF2's characters show their pupils too.
 
 *Stand the model up* (on by default) is a display-only rotation for rigs authored lying down
-(TF2 characters, for example). It never changes saved or exported data.
+(TF2 characters, for example: their reference skeletons are Y-up). It is applied while the
+animation still lies like the reference pose – a new animation, say – and worked out again when
+an animation is opened, created or imported. Animations that are upright already, such as an SMD
+from a decompiled `_animations` model, are shown as they are. It never changes saved or exported
+data.
 
 ## Camera (free fly)
 
@@ -60,7 +68,7 @@ playback.
 What "moving" a bone does:
 
 - an **IK hand/foot** (green, easy rig on) goes where you drag it and the whole limb follows;
-- the **root bone** is translated (moves the whole model);
+- the **root bone** and, with the easy rig on, the **pelvis** are translated;
 - any **other bone swings around its parent's joint**, so the skeleton keeps its bone lengths
   (drag an elbow and the upper arm turns at the shoulder). Turn on *Moving a bone stretches it*
   to translate the bone itself instead, like Source Filmmaker's move tool.
@@ -93,6 +101,29 @@ upper arm/forearm (thigh/calf), with the clavicle and pelvis left alone.
   perfectly straight, knees follow the toes and elbows point the opposite way.
 - The upper and lower bones get a fixed, twist-free orientation, so dragging back and forth
   never corkscrews the arm. Dragging back to a spot gives exactly the same pose.
+
+### Hands and feet stay put
+
+With *Hands and feet stay put* on (the default), the easy rig behaves like Source Filmmaker's,
+where hands and feet have IK handles of their own: moving or turning the **pelvis**, the
+**spine**, a **clavicle** or any other bone above a limb leaves its hand/foot exactly where it
+was, rotation included, and the elbow/knee keeps pointing the same way (towards a point in
+front of where it was). Lower the pelvis and the knees bend; turn the chest and the hands stay
+on whatever they were holding.
+
+- This applies to the Move and Rotate tools and to the bone's Position / Rotation fields.
+- During one drag the hands and feet keep their spot even when the limb can't reach it for a
+  moment: lift the pelvis past the legs' length and they lift off and stretch towards the spot,
+  bring it back down and they land where they were.
+- The "pelvis" is the bone the whole body hangs from: the deepest bone above every limb and the
+  bone named `pelvis`/`hips`. That is the pelvis itself on most rigs (TF2's `bip_pelvis`, HL2's
+  `ValveBiped.Bip01_Pelvis`), and Biped's centre-of-mass bone `ValveBiped.Bip01` on rigs whose
+  spine hangs from it. Bones *above* it (a separate root bone) still carry the whole model,
+  hands and feet included, like SFM's `rig_root`.
+- Bones inside a limb (upper arm, forearm, thigh, calf, hand, foot, fingers) are still posed
+  directly. Rotating the upper arm swings the arm.
+- Turn the option off to have the hands and feet move with the body again, for example to
+  move a whole TF2 character by its pelvis (there the pelvis is the root).
 
 ## Keys, frames and transitions
 
@@ -162,6 +193,9 @@ If the SMD's bones are not the same as the QC's, a popup lists the differences f
 | Extra bone in the SMD | ignored |
 | Bone with a different parent | converted through world space, so it stays where the SMD puts it |
 | Differently proportioned skeleton (many bone lengths differ, e.g. a female animation on a male model) | the SMD's rotations are used with the model's own bone lengths, and root motion is scaled by the size ratio, so the mesh doesn't stretch |
+
+From the command line, `--qc <file> --import-smd <file>` imports an SMD (accepting skeleton
+differences) right after the QC opens.
 
 `tests/animator_smd_import.rs` checks a round trip on the same skeleton (positions within
 0.0001 units, rotations within 0.06°, the limit of SMD's Euler angles), reparented, missing and

@@ -4,6 +4,7 @@
 pub mod anim;
 pub mod compile;
 pub mod decompile;
+pub mod fixes;
 pub mod formats;
 pub mod gamefs;
 pub mod render;

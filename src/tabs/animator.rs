@@ -21,20 +21,25 @@ enum Modal {
     ConfirmDiscard(Box<PendingAction>),
 }
 
-/// Rotation that makes the root -> head direction point up (+Z).
-fn stand_up_rotation(rig: &Rig) -> Quat {
-    let w = rig.world(&rig.bind);
-    let root = rig.bones.iter().position(|b| b.parent < 0).unwrap_or(0);
-    let head = rig.bones.iter().position(|b| b.name.to_ascii_lowercase().contains("head")).or_else(|| {
-        let r: Vec3 = w[root].translation.into();
-        (0..w.len()).max_by(|&a, &b| (Vec3::from(w[a].translation) - r).length().total_cmp(&(Vec3::from(w[b].translation) - r).length()))
-    });
-    let Some(h) = head else { return Quat::IDENTITY };
-    let v = (Vec3::from(w[h].translation) - Vec3::from(w[root].translation)).normalize_or_zero();
-    if v == Vec3::ZERO || v.dot(Vec3::Z) > 0.7 {
-        return Quat::IDENTITY;
+/// Rotation that makes the root -> head direction of `pose` point up (+Z); identity when it
+/// already does.
+fn stand_up_rotation(rig: &Rig, pose: &[(Vec3, Quat)]) -> Quat {
+    match rig.body_up(pose) {
+        Some(v) if v.dot(Vec3::Z) <= 0.7 => Quat::from_rotation_arc(v, Vec3::Z),
+        _ => Quat::IDENTITY,
     }
-    Quat::from_rotation_arc(v, Vec3::Z)
+}
+
+/// "Stand the model up" for an animation of `rig` whose first frame is `first`. Rigs authored
+/// lying down (TF2's reference skeletons are Y-up) are stood up, but only while the animation
+/// still lies like the reference pose: animations made in animation space (an SMD from a
+/// decompiled model, say) are upright already, and rotating them again would lay them down.
+fn display_rotation(rig: &Rig, first: Option<&[(Vec3, Quat)]>) -> Quat {
+    let bind = stand_up_rotation(rig, &rig.bind);
+    match first {
+        Some(p) if bind != Quat::IDENTITY && stand_up_rotation(rig, p) == Quat::IDENTITY => Quat::IDENTITY,
+        _ => bind,
+    }
 }
 
 fn rotated_bounds(q: Quat, mn: Vec3, mx: Vec3) -> (Vec3, Vec3) {
@@ -197,6 +202,10 @@ pub struct AnimatorTab {
     bone_filter: String,
     chains: Vec<IkChain>,
     easy_rig: bool,
+    /// easy rig: moving the body leaves the hands and feet where they are (like SFM)
+    ik_pin: bool,
+    /// the limbs held in place during the current drag: (edited bone, frame, pins)
+    pins: Option<(usize, u32, Vec<anim::LimbPin>)>,
     show_mesh: bool,
     show_bones: bool,
     bone_names: bool,
@@ -249,6 +258,8 @@ impl Default for AnimatorTab {
             bone_filter: String::new(),
             chains: Vec::new(),
             easy_rig: false,
+            ik_pin: true,
+            pins: None,
             show_mesh: true,
             show_bones: true,
             bone_names: false,
@@ -277,7 +288,8 @@ impl AnimatorTab {
                     sh.error(w.clone());
                 }
                 self.load_materials(&rig, sh);
-                self.display_rot = if self.auto_stand { stand_up_rotation(&rig) } else { Quat::IDENTITY };
+                // a new animation starts from the reference pose
+                self.display_rot = if self.auto_stand { display_rotation(&rig, None) } else { Quat::IDENTITY };
                 // frame camera on the mesh
                 let mut mn = Vec3::splat(f32::MAX);
                 let mut mx = Vec3::splat(f32::MIN);
@@ -321,6 +333,15 @@ impl AnimatorTab {
         }
     }
 
+    /// Work "Stand the model up" out again for the current animation (when one is opened,
+    /// created or imported; not while it is edited, so the view does not jump).
+    fn update_display_rot(&mut self) {
+        self.display_rot = match (&self.rig, self.auto_stand) {
+            (Some(rig), true) => display_rotation(rig, self.doc.as_ref().map(|d| d.sample(0.0, &rig.bind)).as_deref()),
+            _ => Quat::IDENTITY,
+        };
+    }
+
     pub fn easy_rig_now(&mut self) {
         if let Some(rig) = &self.rig {
             self.chains = anim::detect_chains(rig);
@@ -332,6 +353,15 @@ impl AnimatorTab {
     /// animator viewport once it has settled, then close the app.
     pub fn cli_screenshot(&mut self, path: std::path::PathBuf, focus: Option<(String, f32)>) {
         self.cli_shot = Some(CliShot { path, focus, frames: 0, taken: false });
+    }
+
+    /// `--import-smd <file>` with `--qc`: import an SMD animation, accepting skeleton differences.
+    pub fn cli_import_smd(&mut self, path: &Path, sh: &mut Shared) {
+        self.import_smd(path, sh);
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::ImportMismatch { smd, m, path } => self.finish_import(&smd, &m, &path),
+            other => self.modal = other,
+        }
     }
 
     /// `--bone <name>` selects a bone, `--tool move|rotate` picks the posing tool.
@@ -508,6 +538,7 @@ impl AnimatorTab {
         self.undo.clear();
         self.redo.clear();
         self.frame = 0.0;
+        self.update_display_rot();
     }
 
     fn run_or_confirm(&mut self, action: PendingAction, sh: &mut Shared) {
@@ -527,6 +558,7 @@ impl AnimatorTab {
                     self.dirty = false;
                     self.undo.clear();
                     self.frame = 0.0;
+                    self.update_display_rot();
                 }
             }
             PendingAction::OpenQc(p) => {
@@ -581,6 +613,7 @@ impl AnimatorTab {
         self.redo.clear();
         self.frame = 0.0;
         self.playing = false;
+        self.update_display_rot();
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, sh: &mut Shared) {
@@ -594,6 +627,7 @@ impl AnimatorTab {
         self.push_textures(sh);
         if !ui.input(|i| i.pointer.any_down()) {
             self.in_gesture = false;
+            self.pins = None;
         }
         self.shortcuts(ui, sh);
         self.toolbar(ui, sh);
@@ -726,7 +760,9 @@ impl AnimatorTab {
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(rig) = &self.rig else { return };
+        if self.rig.is_none() {
+            return;
+        }
         ui.label(RichText::new("Display").strong());
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.show_mesh, "Mesh");
@@ -736,11 +772,17 @@ impl AnimatorTab {
             ui.selectable_value(&mut self.mode, RenderMode::Smooth, "Shaded");
             ui.selectable_value(&mut self.mode, RenderMode::Wireframe, "Wire");
         });
+        let mut stand_changed = false;
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut self.auto_stand, "Stand the model up").on_hover_text("Display only: some rigs (e.g. TF2 characters) are authored lying down. Exported animations are not affected.").changed() {
-                self.display_rot = if self.auto_stand { stand_up_rotation(rig) } else { Quat::IDENTITY };
-            }
+            stand_changed = ui
+                .checkbox(&mut self.auto_stand, "Stand the model up")
+                .on_hover_text("Display only: some rigs (e.g. TF2 characters) have a reference pose that lies down; it is stood up while an animation still lies like it. Animations that are upright already (e.g. imported from a decompiled model) are left as they are. Exported animations are not affected.")
+                .changed();
         });
+        if stand_changed {
+            self.update_display_rot();
+        }
+        let Some(rig) = &self.rig else { return };
         ui.separator();
         // ---- posing tool
         ui.label(RichText::new("Posing tool").strong());
@@ -749,7 +791,7 @@ impl AnimatorTab {
             ui.selectable_value(&mut self.tool, Tool::Rotate, "Rotate").on_hover_text("Rings: turn left/right (red), tilt up/down (green), twist (outer). Centre: move freely");
             ui.label(RichText::new("right-click a bone to switch").small().weak());
         });
-        ui.checkbox(&mut self.move_translates, "Moving a bone stretches it").on_hover_text("Off: moving a bone that isn't an IK hand/foot swings it around its parent's joint, so bone lengths stay the same.\nOn: the bone itself is translated (like Source Filmmaker's move tool).");
+        ui.checkbox(&mut self.move_translates, "Moving a bone stretches it").on_hover_text("Off: moving a bone that isn't an IK hand/foot (or, with the easy rig, the pelvis) swings it around its parent's joint, so bone lengths stay the same.\nOn: the bone itself is translated (like Source Filmmaker's move tool).");
         ui.separator();
         // ---- easy rig
         ui.label(RichText::new("Easy rig (IK)").strong());
@@ -761,6 +803,9 @@ impl AnimatorTab {
             }
         } else {
             ui.checkbox(&mut self.easy_rig, "Easy rig enabled");
+            ui.checkbox(&mut self.ik_pin, "Hands and feet stay put").on_hover_text(
+                "Like Source Filmmaker's easy rig: moving or turning the pelvis, the spine, a clavicle or any other bone above a limb leaves its hand/foot where it is (rotation included), and the elbow/knee keeps pointing the same way.\nBones above the pelvis (a separate root bone) still carry the whole model.\nOff: the hands and feet move with the body.",
+            );
             let mut remove = None;
             for (i, c) in self.chains.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -790,7 +835,7 @@ impl AnimatorTab {
                 }
             }
         }
-        ui.label(RichText::new("Drag a joint or the gizmo to pose: an IK hand/foot (green) pulls the whole limb, an elbow/knee (blue) swings it while the hand/foot stays put, Rotate turns the bone itself. Drag empty space to orbit. Ctrl+drag moves the selected bone from anywhere.").small().weak());
+        ui.label(RichText::new("Drag a joint or the gizmo to pose: an IK hand/foot (green) pulls the whole limb, an elbow/knee (blue) swings it while the hand/foot stays put, Rotate turns the bone itself. Moving the pelvis or spine leaves the hands and feet where they are. Drag empty space to orbit. Ctrl+drag moves the selected bone from anywhere.").small().weak());
         ui.separator();
 
         // ---- selected bone transform
@@ -802,23 +847,30 @@ impl AnimatorTab {
                 let e = quat_to_euler(q);
                 let mut pos = [p.x, p.y, p.z];
                 let mut rot = [e.x.to_degrees(), e.y.to_degrees(), e.z.to_degrees()];
-                let mut changed = false;
+                let (mut pos_changed, mut rot_changed) = (false, false);
                 egui::Grid::new("bone_xf").num_columns(4).show(ui, |ui| {
                     ui.label("Position");
                     for v in &mut pos {
-                        changed |= ui.add(egui::DragValue::new(v).speed(0.05).max_decimals(3)).changed();
+                        pos_changed |= ui.add(egui::DragValue::new(v).speed(0.05).max_decimals(3)).changed();
                     }
                     ui.end_row();
                     ui.label("Rotation °");
                     for v in &mut rot {
-                        changed |= ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2)).changed();
+                        rot_changed |= ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2)).changed();
                     }
                     ui.end_row();
                 });
-                if changed {
+                if pos_changed || rot_changed {
+                    let mut pose = sampled.clone();
+                    let fresh = self.fresh_pins(rig, &sampled, Some((b, !rot_changed)));
+                    pose[b] = (Vec3::from_array(pos), euler_to_quat(Vec3::new(rot[0].to_radians(), rot[1].to_radians(), rot[2].to_radians())));
+                    anim::restore_limbs(rig, &mut pose, self.current_pins(&fresh));
+                    if let Some(p) = fresh {
+                        self.pins = Some(p);
+                    }
                     self.begin_edit();
-                    if let Some(pose) = self.edit_pose() {
-                        pose[b] = (Vec3::from_array(pos), euler_to_quat(Vec3::new(rot[0].to_radians(), rot[1].to_radians(), rot[2].to_radians())));
+                    if let Some(p) = self.edit_pose() {
+                        *p = pose;
                     }
                 }
                 ui.horizontal(|ui| {
@@ -1325,6 +1377,53 @@ impl AnimatorTab {
         self.chains.iter().find(|c| c.enabled && c.bones.len() >= 3 && c.bones[c.bones.len() - 2] == b).map(|c| c.bones.clone())
     }
 
+    /// The easy rig's pelvis (moving it translates it, like Source Filmmaker's rig_pelvis).
+    fn pelvis(&self, rig: &Rig) -> Option<usize> {
+        if self.easy_rig {
+            anim::pelvis_bone(rig, &self.chains)
+        } else {
+            None
+        }
+    }
+
+    /// The bone whose own transform dragging handle `h` of bone `b` changes, and whether only
+    /// its position changes (see [`Self::move_bone`]); `None` for an IK hand/foot or
+    /// elbow/knee, whose limb the IK solve poses itself.
+    fn edited_bone(&self, rig: &Rig, world: &[Affine3A], b: usize, h: Handle) -> Option<(usize, bool)> {
+        if matches!(h, Handle::RotH | Handle::RotV | Handle::Twist) {
+            return Some((b, false));
+        }
+        if self.ik_chain_for(b).is_some() || self.ik_chain_with_joint(b).is_some() {
+            return None;
+        }
+        let parent = rig.bones[b].parent;
+        if parent < 0 || self.move_translates || self.pelvis(rig) == Some(b) {
+            return Some((b, true));
+        }
+        let (p, pp): (Vec3, Vec3) = (world[b].translation.into(), world[parent as usize].translation.into());
+        Some(if (p - pp).length() > 1e-3 { (parent as usize, false) } else { (b, true) })
+    }
+
+    /// Pins for an edit of `edited` (bone, position only) starting from `pose`, unless the
+    /// current drag already pinned the limbs for it: `None` then (see [`Self::current_pins`]).
+    fn fresh_pins(&self, rig: &Rig, pose: &[(Vec3, Quat)], edited: Option<(usize, bool)>) -> Option<(usize, u32, Vec<anim::LimbPin>)> {
+        let key = edited.map(|e| e.0).unwrap_or(usize::MAX);
+        let frame = self.current_frame();
+        if self.pins.as_ref().is_some_and(|(k, f, _)| *k == key && *f == frame) {
+            return None;
+        }
+        let pins = match edited {
+            Some((e, position_only)) if self.easy_rig && self.ik_pin => anim::pin_limbs(rig, pose, &self.chains, e, position_only),
+            _ => Vec::new(),
+        };
+        Some((key, frame, pins))
+    }
+
+    /// The limbs to hold in place: `fresh` ones, else the current drag's.
+    fn current_pins<'a>(&'a self, fresh: &'a Option<(usize, u32, Vec<anim::LimbPin>)>) -> &'a [anim::LimbPin] {
+        fresh.as_ref().or(self.pins.as_ref()).map(|p| p.2.as_slice()).unwrap_or_default()
+    }
+
     /// Screen layout of the gizmo for the selected bone in pose `world`.
     fn gizmo(&self, world: &[Affine3A], vp: glam::Mat4, rect: egui::Rect) -> Option<Gizmo> {
         if !self.show_bones {
@@ -1353,10 +1452,13 @@ impl AnimatorTab {
     /// Apply one frame of dragging handle `h` by `d` screen pixels to the selected bone.
     fn apply_gizmo(&mut self, h: Handle, d: egui::Vec2, pos: Option<egui::Pos2>, rect: egui::Rect, vp: glam::Mat4) {
         let Some(b) = self.sel_bone else { return };
-        let new_pose = {
+        let (new_pose, fresh) = {
             let (Some(rig), Some(doc)) = (&self.rig, &self.doc) else { return };
             let mut pose = doc.sample(self.current_frame() as f32, &rig.bind);
             let world = rig.world(&pose);
+            // easy rig: the limbs this edit would carry along stay where they were when the
+            // drag started
+            let fresh = self.fresh_pins(rig, &pose, self.edited_bone(rig, &world, b, h));
             let Some(g) = self.gizmo(&world, vp, rect).or_else(|| {
                 // gizmo hidden (bones off): free moves still work
                 let p: Vec3 = world.get(b)?.translation.into();
@@ -1389,17 +1491,21 @@ impl AnimatorTab {
                     rotate_bone(rig, &mut pose, &world, b, Quat::from_axis_angle(toward_camera, -da));
                 }
             }
-            pose
+            anim::restore_limbs(rig, &mut pose, self.current_pins(&fresh));
+            (pose, fresh)
         };
+        if let Some(p) = fresh {
+            self.pins = Some(p);
+        }
         self.begin_edit();
         if let Some(p) = self.edit_pose() {
             *p = new_pose;
         }
     }
 
-    /// Move bone `b` by `delta` (rig space): an IK hand/foot drags its limb, the root
-    /// translates, any other bone swings around its parent's joint (or translates when
-    /// "Move stretches bones" is on).
+    /// Move bone `b` by `delta` (rig space): an IK hand/foot drags its limb, the root and the
+    /// easy rig's pelvis translate, any other bone swings around its parent's joint (or
+    /// translates when "Move stretches bones" is on).
     fn move_bone(&self, rig: &Rig, pose: &mut [(Vec3, Quat)], world: &[Affine3A], b: usize, delta: Vec3) {
         if delta == Vec3::ZERO {
             return;
@@ -1420,7 +1526,7 @@ impl AnimatorTab {
             return;
         }
         let pw = world[parent as usize];
-        if !self.move_translates {
+        if !self.move_translates && self.pelvis(rig) != Some(b) {
             let pp: Vec3 = pw.translation.into();
             let (v0, v1) = (p - pp, p + delta - pp);
             if v0.length() > 1e-3 && v1.length() > 1e-3 {

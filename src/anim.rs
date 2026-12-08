@@ -52,10 +52,23 @@ pub struct RigEyeball {
     pub radius: f32,
 }
 
+/// Which way the body points in a pose: the direction from the root bone to the head (the
+/// first bone named "...head...", else the bone farthest from the root). +Z for most rigs;
+/// TF2's reference skeletons are authored lying down, pointing along +Y. `None` when the
+/// rig has no such bone.
+pub fn body_up(bones: &[SmdNode], world: &[Affine3A]) -> Option<Vec3> {
+    let root = bones.iter().position(|b| b.parent < 0)?;
+    let r = Vec3::from(world.get(root)?.translation);
+    let head = bones.iter().position(|b| b.name.to_ascii_lowercase().contains("head")).or_else(|| (0..world.len()).max_by(|&a, &b| (Vec3::from(world[a].translation) - r).length().total_cmp(&(Vec3::from(world[b].translation) - r).length())))?;
+    let v = (Vec3::from(world.get(head)?.translation) - r).normalize_or_zero();
+    (v != Vec3::ZERO).then_some(v)
+}
+
 /// Read the `eyeball` lines inside the QC's `$model` blocks:
 /// `eyeball <name> <bone> <x> <y> <z> <material> <diameter> <angle> <iris material> <iris size>`.
 /// The position is in model space; studiomdl takes the eye to look along the model's forward
-/// axis, which this works out from where the eyes sit relative to their bone (in front of it).
+/// axis, which this works out from where the eyes sit relative to their bone (in front of it,
+/// across the body's up direction: TF2 reference skeletons are Y-up, so "up" is not always +Z).
 fn qc_eyeballs(q: &Qc, bones: &[SmdNode], bind: &[(Vec3, Quat)]) -> Vec<RigEyeball> {
     let world = world_of(bones, bind);
     let mut raw: Vec<(String, usize, Vec3, f32, f32)> = Vec::new();
@@ -79,16 +92,17 @@ fn qc_eyeballs(q: &Qc, bones: &[SmdNode], bind: &[(Vec3, Quat)]) -> Vec<RigEyeba
     if raw.is_empty() {
         return Vec::new();
     }
-    // forward: horizontal direction from the eyes' bone (head) to the middle of the eyes
+    // forward: from the eyes' bone (head) to the middle of the eyes, across the body's up
+    let up = body_up(bones, &world).unwrap_or(Vec3::Z);
     let mid = raw.iter().map(|r| r.2).sum::<Vec3>() / raw.len() as f32;
     let head = Vec3::from(world[raw[0].1].translation);
     let mut fwd = mid - head;
-    fwd.z = 0.0;
-    let forward = if fwd.length() > 1e-3 { fwd.normalize() } else { -Vec3::Y };
+    fwd -= up * fwd.dot(up);
+    let forward = if fwd.length() > 1e-3 { fwd.normalize() } else { up.any_orthonormal_vector() };
     raw.into_iter()
         .map(|(material, bone, pos, radius, iris_scale)| {
             let inv = world[bone].inverse();
-            RigEyeball { material, bone, org: inv.transform_point3(pos), forward: inv.transform_vector3(forward), up: inv.transform_vector3(Vec3::Z), iris_scale, radius }
+            RigEyeball { material, bone, org: inv.transform_point3(pos), forward: inv.transform_vector3(forward), up: inv.transform_vector3(up), iris_scale, radius }
         })
         .collect()
 }
@@ -185,6 +199,11 @@ impl Rig {
 
     pub fn world(&self, pose: &[(Vec3, Quat)]) -> Vec<Affine3A> {
         world_of(&self.bones, pose)
+    }
+
+    /// [`body_up`] of a pose.
+    pub fn body_up(&self, pose: &[(Vec3, Quat)]) -> Option<Vec3> {
+        body_up(&self.bones, &self.world(pose))
     }
 
     pub fn bone_index(&self, name: &str) -> Option<usize> {
@@ -441,6 +460,161 @@ fn solve_two_bone(rig: &Rig, pose: &mut [(Vec3, Quat)], setup: &LimbSetup, (ia, 
     // the hand/foot keeps its world orientation
     let w = rig.world(pose);
     set_world_rot(rig, pose, &w, ic, eff_rot);
+}
+
+/// `anc` is a (proper) ancestor of bone `b`.
+fn is_ancestor(rig: &Rig, anc: usize, b: usize) -> bool {
+    let mut p = rig.bones.get(b).map(|n| n.parent).unwrap_or(-1);
+    for _ in 0..rig.bones.len() {
+        if p < 0 {
+            return false;
+        }
+        if p as usize == anc {
+            return true;
+        }
+        p = rig.bones[p as usize].parent;
+    }
+    false
+}
+
+/// The easy rig's pelvis: the bone the whole body hangs from, i.e. the deepest bone above
+/// every limb and the bone named "pelvis"/"hips" (that is the pelvis itself on most rigs, and
+/// Biped's centre-of-mass bone `Bip01` on rigs whose spine hangs from it rather than from
+/// `Bip01_Pelvis`). Bones above it (a separate root) carry the whole character.
+pub fn pelvis_bone(rig: &Rig, chains: &[IkChain]) -> Option<usize> {
+    let mut bones: Vec<usize> = chains.iter().filter(|c| c.bones.len() >= 3).map(|c| c.bones[c.bones.len() - 3]).collect();
+    let named = (0..rig.bones.len()).find(|&i| has_any(&rig.bones[i].name, &["pelvis", "hips"]) && bones.iter().any(|&u| is_ancestor(rig, i, u)));
+    bones.extend(named);
+    if bones.len() < 2 {
+        return named;
+    }
+    let mut p = bones[0] as i32;
+    while p >= 0 {
+        let pu = p as usize;
+        if bones.iter().all(|&b| b == pu || is_ancestor(rig, pu, b)) {
+            return Some(pu);
+        }
+        p = rig.bones[pu].parent;
+    }
+    None
+}
+
+/// An easy-rig limb held where it is while the body moves. Source Filmmaker's easy rig drives
+/// the hands and feet from IK handles of their own and points the elbows/knees at pole
+/// handles, so moving or turning the pelvis, the spine or a clavicle leaves the hands and feet
+/// in place and the elbows/knees pointing the same way. See [`pin_limbs`] / [`restore_limbs`].
+#[derive(Clone, Debug)]
+pub struct LimbPin {
+    /// upper / lower / end bone (upper arm, forearm, hand or thigh, calf, foot)
+    bones: (usize, usize, usize),
+    lengths: (f32, f32),
+    /// where the hand/foot stays, and its world rotation
+    end: Vec3,
+    end_rot: Quat,
+    /// the point the elbow/knee keeps pointing at: out in front of it, a limb's length away
+    pole: Vec3,
+    /// the limb when it was pinned: upper / lower bone world rotations and directions, and
+    /// the bend axis (so the limb keeps its twist)
+    upper_rot: Quat,
+    lower_rot: Quat,
+    upper_dir: Vec3,
+    lower_dir: Vec3,
+    hinge: Vec3,
+}
+
+fn pin_limb(rig: &Rig, pose: &[(Vec3, Quat)], chain: &[usize]) -> Option<LimbPin> {
+    let n = chain.len();
+    if n < 3 {
+        return None;
+    }
+    let (ia, ib, ic) = (chain[n - 3], chain[n - 2], chain[n - 1]);
+    let w = rig.world(pose);
+    let (a, b, c) = (Vec3::from(w[ia].translation), Vec3::from(w[ib].translation), Vec3::from(w[ic].translation));
+    let (l1, l2) = ((b - a).length(), (c - b).length());
+    if l1 < 1e-4 || l2 < 1e-4 {
+        return None;
+    }
+    let dir = (c - a).normalize_or(Vec3::Z);
+    let off = (b - a) - dir * (b - a).dot(dir);
+    let bend = if off.length() > (l1 + l2) * 1e-3 {
+        off.normalize()
+    } else {
+        // straight: it would bend about the upper bone's own bend axis (the natural way)
+        let setup = limb_setup(rig, ia, ib, ic);
+        let p = (rot_of(&w[ia]) * setup.hinge_upper).cross(dir);
+        if p.length() > 1e-3 { p.normalize() } else { natural_bend(rig, &w, &setup, ia, dir).unwrap_or_else(|| any_perpendicular(dir)) }
+    };
+    Some(LimbPin {
+        bones: (ia, ib, ic),
+        lengths: (l1, l2),
+        end: c,
+        end_rot: rot_of(&w[ic]),
+        pole: b + bend * (l1 + l2),
+        upper_rot: rot_of(&w[ia]),
+        lower_rot: rot_of(&w[ib]),
+        upper_dir: (b - a) / l1,
+        lower_dir: (c - b) / l2,
+        hinge: dir.cross(bend),
+    })
+}
+
+/// Put a pinned limb back: the hand/foot to where it was pinned (as near as the limb
+/// reaches) with its rotation, the elbow/knee bending towards its pole. Moving the body back
+/// to where it was gives back exactly the pinned pose.
+fn restore_limb(rig: &Rig, pose: &mut [(Vec3, Quat)], pin: &LimbPin) {
+    let (ia, ib, ic) = pin.bones;
+    let (l1, l2) = pin.lengths;
+    let w = rig.world(pose);
+    let a = Vec3::from(w[ia].translation);
+    let to_end = pin.end - a;
+    let dir = if to_end.length() > 1e-5 { to_end.normalize() } else { (pin.upper_dir * l1 + pin.lower_dir * l2).normalize_or(pin.upper_dir) };
+    let dist = to_end.length().clamp((l1 - l2).abs().max(1e-3), l1 + l2);
+    let to_pole = pin.pole - a;
+    let off = to_pole - dir * to_pole.dot(dir);
+    let p = if off.length() > (l1 + l2) * 1e-3 {
+        off.normalize()
+    } else {
+        pin.hinge.cross(dir).normalize_or(any_perpendicular(dir))
+    };
+    let hinge = dir.cross(p);
+    let x = ((l1 * l1 - l2 * l2 + dist * dist) / (2.0 * dist)).clamp(-l1, l1);
+    let y = (l1 * l1 - x * x).max(0.0).sqrt();
+    let elbow = a + dir * x + p * y;
+    let goal = a + dir * dist;
+    let upper = frame_rotation(pin.upper_dir, pin.hinge, elbow - a, hinge) * pin.upper_rot;
+    set_world_rot(rig, pose, &w, ia, upper.normalize());
+    let w = rig.world(pose);
+    let b = Vec3::from(w[ib].translation);
+    let lower = frame_rotation(pin.lower_dir, pin.hinge, goal - b, hinge) * pin.lower_rot;
+    set_world_rot(rig, pose, &w, ib, lower.normalize());
+    let w = rig.world(pose);
+    set_world_rot(rig, pose, &w, ic, pin.end_rot);
+}
+
+/// Pin the easy-rig limbs that changing bone `edited` would carry along: the enabled chains
+/// hanging below it (with `position_only`, also a chain whose shoulder/hip is `edited`
+/// itself). Bones above the pelvis (a separate root) carry the whole character, hands and
+/// feet included, like Source Filmmaker's rig_root, so they pin nothing.
+pub fn pin_limbs(rig: &Rig, pose: &[(Vec3, Quat)], chains: &[IkChain], edited: usize, position_only: bool) -> Vec<LimbPin> {
+    if pelvis_bone(rig, chains).is_some_and(|p| is_ancestor(rig, edited, p)) {
+        return Vec::new();
+    }
+    chains
+        .iter()
+        .filter(|c| c.enabled && c.bones.len() >= 3)
+        .filter(|c| {
+            let upper = c.bones[c.bones.len() - 3];
+            is_ancestor(rig, edited, upper) || (position_only && edited == upper)
+        })
+        .filter_map(|c| pin_limb(rig, pose, &c.bones))
+        .collect()
+}
+
+/// Put the limbs pinned by [`pin_limbs`] back after the body moved.
+pub fn restore_limbs(rig: &Rig, pose: &mut [(Vec3, Quat)], pins: &[LimbPin]) {
+    for p in pins {
+        restore_limb(rig, pose, p);
+    }
 }
 
 // ---------------------------------------------------------------------------

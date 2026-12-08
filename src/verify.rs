@@ -42,6 +42,7 @@ pub fn self_check(mdl: &Mdl, ani: Option<&[u8]>, vvd: Option<&[u8]>, vtx: Option
     let mut worst_pos = 0.0f32;
     let mut worst_rot = 0.0f32;
     let mut bad_frames = 0;
+    let mut nudged = 0usize;
     let mut read_fail = Vec::new();
     for (ai, rel) in &report.anim_files {
         let p = out_dir.join(rel);
@@ -70,9 +71,15 @@ pub fn self_check(mdl: &Mdl, ani: Option<&[u8]>, vvd: Option<&[u8]>, vtx: Option
             for (g, e) in got.iter().zip(exp.iter()) {
                 let dp = (g.0 - e.0).length();
                 let dr = qangle_err(crate::formats::mdl::euler_to_quat(g.1), crate::formats::mdl::euler_to_quat(e.1));
+                // the half-float rounding fix moves a value up to a quarter of a half-float step
+                // (studiomdl then stores exactly the original value), so allow that much
+                let pos_tol = 0.01 + 0.45 * crate::fixes::half_ulp(e.0.abs().max_element());
                 worst_pos = worst_pos.max(dp);
+                if dp > 0.01 && dp <= pos_tol {
+                    nudged += 1;
+                }
                 worst_rot = worst_rot.max(dr);
-                if dp > 0.01 || dr > 0.05 {
+                if dp > pos_tol || dr > 0.05 {
                     bad_frames += 1;
                     if std::env::var("GS_DEBUG_FRAMES").is_ok() {
                         eprintln!("frame mismatch {rel}: got {g:?} expected {e:?} dr {dr}");
@@ -86,7 +93,11 @@ pub fn self_check(mdl: &Mdl, ani: Option<&[u8]>, vvd: Option<&[u8]>, vtx: Option
         "Animation SMDs",
         read_fail.is_empty() && bad_frames == 0,
         if read_fail.is_empty() {
-            format!("{} animation file(s) re-read; worst position error {:.5}, worst rotation error {:.4} deg", report.anim_files.len(), worst_pos, worst_rot)
+            let mut s = format!("{} animation file(s) re-read; worst position error {:.5}, worst rotation error {:.4} deg", report.anim_files.len(), worst_pos, worst_rot);
+            if nudged > 0 {
+                s.push_str(&format!(" ({nudged} bone value(s) deliberately moved by up to a quarter of a half-float step so studiomdl stores the original value)"));
+            }
+            s
         } else {
             format!("Problems: {}", read_fail.join("; "))
         },
@@ -406,6 +417,7 @@ pub fn compare_models(a: &Mdl, a_ani: Option<&[u8]>, b: &Mdl, b_ani: Option<&[u8
     let mut worst_p_at = String::new();
     let mut loop_notes: Vec<String> = Vec::new();
     let mut loop_frame_diffs: Vec<String> = Vec::new();
+    let mut loop_half_notes: Vec<String> = Vec::new();
     let mut split_notes: Vec<String> = Vec::new();
     let mut frameanim_skipped: Vec<String> = Vec::new();
     let mut worst_r_at = String::new();
@@ -465,20 +477,51 @@ pub fn compare_models(a: &Mdl, a_ani: Option<&[u8]>, b: &Mdl, b_ani: Option<&[u8
             if frames.last() != Some(&(da.numframes - 1)) && da.numframes > 1 {
                 frames.push(da.numframes - 1);
             }
+            // studiomdl overwrites a looping animation's last frame with its first. A bone it
+            // changed there may become constant, and studiomdl then stores it as a half float,
+            // which costs up to one half-float step on the other frames too.
+            let mut fixup_bones: Vec<usize> = Vec::new();
+            if (da.flags | db.flags) & 1 != 0 && da.numframes > 1 {
+                let f = da.numframes - 1;
+                let first = with_root_motion(a, ia, 0, a.decode_frame(ia, 0, a_ani));
+                let pa = with_root_motion(a, ia, f, a.decode_frame(ia, f, a_ani));
+                let pb = with_root_motion(b, ib, f, b.decode_frame(ib, f, b_ani));
+                for (bi, m) in bone_map.iter().enumerate() {
+                    let Some(m) = *m else { continue };
+                    let changed = (pa[bi].0 - pb[m].0).length() > 0.1 || qangle_err(pa[bi].1, pb[m].1) > 1.0;
+                    // the fix-up only explains a last frame that differs from the first in the
+                    // original and that studiomdl moved toward the first
+                    let pos_toward = (pb[m].0 - first[bi].0).length() < (pa[bi].0 - first[bi].0).length() * 0.5;
+                    let rot_toward = qangle_err(pb[m].1, first[bi].1) < qangle_err(pa[bi].1, first[bi].1) * 0.5;
+                    let looped_differently = (pa[bi].0 - first[bi].0).length() > 0.1 || qangle_err(pa[bi].1, first[bi].1) > 1.0;
+                    if changed && looped_differently && (pos_toward || rot_toward) {
+                        fixup_bones.push(bi);
+                    }
+                }
+            }
             for f in frames {
                 // root bones are compared in world space (local + extracted movement): compilers
                 // may split the same motion differently between the bone and the movement track
                 let pa = with_root_motion(a, ia, f, a.decode_frame(ia, f, a_ani));
                 let pb = with_root_motion(b, ib, f, b.decode_frame(ib, f, b_ani));
-                let loop_fixup_frame = da.flags & 1 != 0 && f == da.numframes - 1 && da.numframes > 1;
+                let last = f == da.numframes - 1 && da.numframes > 1;
                 for (bi, m) in bone_map.iter().enumerate() {
                     let Some(m) = m else { continue };
                     let dp = (pa[bi].0 - pb[*m].0).length();
                     let dr = qangle_err(pa[bi].1, pb[*m].1);
-                    if loop_fixup_frame && (dp > 0.1 || dr > 1.0) {
-                        // studiomdl blends a looping animation's last frame toward its first
-                        loop_frame_diffs.push(format!("{} bone {}", da.name, a.bones[bi].name));
-                        continue;
+                    if fixup_bones.contains(&bi) {
+                        if last {
+                            loop_frame_diffs.push(format!("{} bone {}", da.name, a.bones[bi].name));
+                            continue;
+                        }
+                        let step = crate::fixes::half_ulp(pa[bi].0.abs().max_element());
+                        if dp > 0.01 && dp <= step * 1.75 && dr < 0.1 {
+                            let n = format!("{} bone {}", da.name, a.bones[bi].name);
+                            if !loop_half_notes.contains(&n) {
+                                loop_half_notes.push(n);
+                            }
+                            continue;
+                        }
                     }
                     if dp > worst_p {
                         worst_p = dp;
@@ -511,6 +554,12 @@ pub fn compare_models(a: &Mdl, a_ani: Option<&[u8]>, b: &Mdl, b_ani: Option<&[u8
     }
     if !loop_frame_diffs.is_empty() {
         notes.push_str(&format!(". Note: studiomdl's loop fix-up changed the last frame of: {}", summarize(&loop_frame_diffs)));
+    }
+    if !loop_half_notes.is_empty() {
+        notes.push_str(&format!(
+            ". Note: the loop fix-up left these bones without motion, so studiomdl stored them as half floats, which moves them by up to one half-float step on every frame (no QC option avoids this): {}",
+            summarize(&loop_half_notes)
+        ));
     }
     if !split_notes.is_empty() {
         notes.push_str(&format!(
@@ -736,6 +785,26 @@ fn summarize(d: &[String]) -> String {
     s
 }
 
+/// The model studiomdl compiled from a decompiled QC, and how it compares with the original.
+pub struct RoundTrip {
+    pub checks: Vec<Check>,
+    pub mdl: Mdl,
+    pub ani: Option<Vec<u8>>,
+}
+
+/// Why a recompile could not be compared.
+pub struct RoundTripError {
+    pub message: String,
+    /// studiomdl's output (empty when it never ran)
+    pub lines: Vec<String>,
+}
+
+impl From<String> for RoundTripError {
+    fn from(message: String) -> Self {
+        RoundTripError { message, lines: Vec::new() }
+    }
+}
+
 /// Recompile a decompiled QC with studiomdl into a throw-away game folder and compare
 /// the result with the original model.
 pub fn roundtrip(
@@ -745,7 +814,7 @@ pub fn roundtrip(
     fs: Option<&crate::gamefs::GameFs>,
     work: &Path,
     log: &mut dyn FnMut(String),
-) -> Result<Vec<Check>, String> {
+) -> Result<RoundTrip, RoundTripError> {
     use crate::compile::{self, CompileJob, CompileMsg};
     let orig = Mdl::parse(input.mdl.clone()).map_err(|e| e.to_string())?;
     let game = work.join("gs_verify_game");
@@ -771,8 +840,8 @@ pub fn roundtrip(
     let _ = handle.join();
     if !success {
         let issues = compile::analyze_output(&lines, qc);
-        let msg = issues.first().map(|i| i.message.clone()).unwrap_or_else(|| "studiomdl failed".into());
-        return Err(format!("Recompiling the decompiled QC failed: {msg}"));
+        let msg = issues.iter().find(|i| i.severity == crate::formats::qc::Severity::Error).or(issues.first()).map(|i| i.message.clone()).unwrap_or_else(|| "studiomdl failed".into());
+        return Err(RoundTripError { message: format!("Recompiling the decompiled QC failed: {msg}"), lines });
     }
     let model_rel = {
         let n = orig.name.replace('\\', "/");
@@ -789,5 +858,6 @@ pub fn roundtrip(
     let phy_a = input.phy.as_deref().and_then(|d| Phy::parse(d).ok());
     let phy_b = read(".phy").and_then(|d| Phy::parse(&d).ok());
     let ani_b = read(".ani");
-    Ok(compare_models(&orig, input.ani.as_deref(), &new, ani_b.as_deref(), vtx_a.as_ref(), vtx_b.as_ref(), vvd_a.as_ref(), vvd_b.as_ref(), phy_a.as_ref(), phy_b.as_ref()))
+    let checks = compare_models(&orig, input.ani.as_deref(), &new, ani_b.as_deref(), vtx_a.as_ref(), vtx_b.as_ref(), vvd_a.as_ref(), vvd_b.as_ref(), phy_a.as_ref(), phy_b.as_ref());
+    Ok(RoundTrip { checks, mdl: new, ani: ani_b })
 }

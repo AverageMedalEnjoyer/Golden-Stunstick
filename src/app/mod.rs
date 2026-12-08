@@ -145,7 +145,15 @@ impl GoldenStunstick {
                     self.animator.easy_rig_now();
                 }
                 self.animator.cli_select(get("--bone").as_deref(), get("--tool").as_deref());
+                if let Some(smd) = get("--import-smd") {
+                    self.animator.cli_import_smd(std::path::Path::new(&smd), &mut self.shared);
+                }
             }
+        }
+        if let Some(m) = get("--decompile") {
+            self.tab = Tab::Compiler;
+            let has = |k: &str| args.iter().any(|a| a == k);
+            self.compiler.cli_decompile(m, get("--decompile-out").map(PathBuf::from), has("--autofix"), has("--ask-fixes"), has("--approve-fixes"), get("--screenshot").map(PathBuf::from));
         }
         self.pending_model = get("--model");
         self.pending_seq = get("--seq");
@@ -155,7 +163,7 @@ impl GoldenStunstick {
         if let Some(p) = get("--viewer-page") {
             self.viewer.set_panel(&p);
         }
-        if let Some(p) = get("--screenshot") {
+        if let Some(p) = get("--screenshot").filter(|_| self.tab != Tab::Compiler) {
             let focus = get("--focus-bone").map(|b| (b, get("--focus-dist").and_then(|d| d.parse().ok()).unwrap_or(12.0)));
             if self.tab == Tab::Animator {
                 self.animator.cli_screenshot(PathBuf::from(p), focus);

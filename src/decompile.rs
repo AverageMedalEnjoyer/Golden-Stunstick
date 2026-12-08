@@ -626,6 +626,10 @@ pub fn first_sequence_world(mdl: &Mdl, ani: Option<&[u8]>) -> Vec<Affine3A> {
 }
 
 /// Source-space SMD frames for an animation (root motion re-applied, deltas composed on the bind pose).
+///
+/// A delta (additive) animation can carry root motion too (TF2's double-jump layers move the
+/// entity 510 units): studiomdl extracted it before subtracting, so the motion is put back on
+/// top of the composed pose and the QC lists the `walkframe`s before `subtract`.
 pub fn anim_frames(mdl: &Mdl, ai: usize, ani: Option<&[u8]>) -> Vec<Vec<(Vec3, Vec3)>> {
     let ad = &mdl.anims[ai];
     let delta = ad.flags & STUDIO_DELTA != 0;
@@ -636,7 +640,8 @@ pub fn anim_frames(mdl: &Mdl, ai: usize, ani: Option<&[u8]>) -> Vec<Vec<(Vec3, V
             for (i, b) in mdl.bones.iter().enumerate() {
                 pose[i] = (b.pos + pose[i].0, (b.quat * pose[i].1).normalize());
             }
-        } else if !ad.movements.is_empty() {
+        }
+        if !ad.movements.is_empty() {
             let (mpos, myaw) = mdl.movement_at(ai, f as f32);
             let mq = Quat::from_rotation_z(myaw.to_radians());
             for (i, b) in mdl.bones.iter().enumerate() {
@@ -1167,9 +1172,6 @@ fn build_qc(cx: &mut Ctx, phys_file: Option<&str>, vtas: &HashMap<(usize, usize)
         if ad.flags & STUDIO_POST != 0 {
             let _ = writeln!(a, "\tpost");
         }
-        if ad.flags & STUDIO_DELTA != 0 && cx.report.refpose_anim.is_some() {
-            let _ = writeln!(a, "\tsubtract {} 0", quote(&refpose_name));
-        }
         // explicit walkframes pin each root-motion piece's end frame (studiomdl otherwise
         // re-detects the range and can end a piece early). Pieces without motion flags are
         // written too: they hold the entity still for a while, and leaving them out would merge
@@ -1181,6 +1183,11 @@ fn build_qc(cx: &mut Ctx, phys_file: Option<&str>, vtas: &HashMap<(usize, usize)
             } else {
                 let _ = writeln!(a, "\twalkframe {} {}", mv.endframe, f);
             }
+        }
+        // studiomdl runs these options in QC order: the root motion of a delta animation is
+        // extracted first, then the bind pose is subtracted
+        if ad.flags & STUDIO_DELTA != 0 && cx.report.refpose_anim.is_some() {
+            let _ = writeln!(a, "\tsubtract {} 0", quote(&refpose_name));
         }
         // with $ikchain present studiomdl invents IK rules unless told not to; the exact
         // original rules are written below instead

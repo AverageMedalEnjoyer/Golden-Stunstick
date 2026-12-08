@@ -99,6 +99,7 @@ studiomdl with probe models (`tests/probe.rs`) instead of assumed:
 | `$staticprop` mesh and collision | rotated +90° about Z | rotated −90° |
 | `$collisionmodel` | bone space, posed by frame 0 of the first sequence | posed back to the bind pose |
 | Root motion (`LX`, `LY`…) | removed from the root bone | added back; `walkframe` pins each piece |
+| Root motion of a delta (additive) animation | extracted before `subtract` (options run in QC order) | added back on top of the bind pose; `walkframe` written before `subtract` |
 | `loop` on an `$animation` | overwrites the last frame with the first | put on the sequence when the frames differ |
 | `$ikchain` present | invents IK rules | the exact rules + `noautoik` |
 | `$weightlist` | ignores bones it hasn't loaded yet; sequences take weights from animations | declared after `$definebone`, attached to the animations |
@@ -121,6 +122,30 @@ Every decompile runs two checks and shows them under **Accuracy report**:
    (eye/illum positions, boxes, surface prop, contents, flags, pose parameters, IK chains,
    includes, flexes, mass) and physics (solids, convex pieces, bounds, per-bone masses).
 
+### Fixing differences
+
+Under **Accuracy**, two more options build on the recompile comparison (so they need *Verify by
+recompiling*; turning an option off turns off the ones below it):
+
+- **Automatically fix differences** – when the comparison finds a difference Golden Stunstick
+  knows how to repair, the decompiled files are fixed, recompiled and compared again (a few
+  rounds, in case one fix uncovers another) before the final report is shown. The report then has
+  a *Fixes applied* line, and the log lists every fix.
+- **Ask before making fixes** (only with the option above) – the fixes are not applied right away.
+  They are listed under **Suggested fixes**, next to *Accuracy report*, with a green count of the
+  fixes still waiting. **Approve** applies a fix (then recompiles and compares again, applying
+  follow-ups of the same kind too); **Deny** drops it, and that kind of fix is not suggested again
+  for the model. *Suggested fixes* is hidden when nothing is waiting.
+
+| Difference found | Fix |
+|---|---|
+| Animated bone positions come back one half-float step closer to zero (e.g. a bone parked 400 units away, off by 0.25 units per axis): studiomdl stores them as half floats, recalculates them a hair below the value and truncates | the values are moved a quarter step away from zero in the animation SMDs, so studiomdl stores exactly the original value (the self-check allows that quarter step and says how many values were moved) |
+| studiomdl wrote a newer MDL version (49+) or the frame-anim encoding, which version-48 games cannot load | every other `studiomdl.exe` in your Steam libraries is tried (Source SDK Base 2013 first) until one writes the original version; it is used for the verification and set as the session's studiomdl.exe |
+| studiomdl removed bones (or stopped on an unknown bone) | the model is decompiled again with `$definebone` for every bone |
+| *Skip auto-generated hitboxes* was on, but studiomdl generates different hitboxes | the model is decompiled again with the hitboxes written |
+
+Fixes that decompile again repeat the file edits approved earlier, so nothing is lost.
+
 Results from the test suite on TF2 (all checks pass):
 
 | Model | Notes |
@@ -130,10 +155,22 @@ Results from the test suite on TF2 (all checks pass):
 | `weapons/c_models/c_shotgun/c_shotgun.mdl` | 10 attachments, bone kept by `$definebone` |
 | `player/heavy.mdl` | 79 bones, 259 sequences, 46 flexes, eyeballs, 16-solid ragdoll, 8 skins, LODs |
 | `player/heavy_animations.mdl` | 819 animations, 317 sequences, IK rules, blends, weightlists; 14 350 frames compared, worst error 0.06 units / 0.08° (studiomdl re-compression) |
+| `player/scout_animations.mdl` | 1012 animations, delta double-jump layers with 510 units of root motion; with the half-float fix (`tests/roundtrip.rs`, `autofix_scout_animations`) 20 527 frames compared, worst error 0.06 units / 0.1° |
 
 Differences that studiomdl itself introduces are reported as notes, not hidden: vertex welding,
 unused materials in the original, header mass vs. edited ragdoll masses, and looping animations
-whose last frame differs from the first.
+whose last frame differs from the first. A looping sequence's `loop` also flags its *first*
+animation, and studiomdl then overwrites that animation's last frame; a bone that loses its
+motion that way is stored as a half float, so it can move by up to one half-float step on every
+frame. No QC option avoids this, and the report names those bones in a note.
+
+### Command line
+
+`--session <name> --decompile <models/...mdl> [--decompile-out <folder>] [--autofix]
+[--ask-fixes] [--approve-fixes] [--screenshot <png>]` decompiles a model of the mounted game
+(into the session's `decompiled` folder unless `--decompile-out` is given), optionally approves
+every suggested fix, and with `--screenshot` saves the whole window once everything is done,
+then closes.
 
 ### Known limitations
 

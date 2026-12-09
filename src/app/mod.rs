@@ -6,7 +6,7 @@ pub mod theme;
 
 use crate::gamefs::GameFs;
 use crate::render::SharedRenderer;
-use crate::tabs::{animator::AnimatorTab, compiler::CompilerTab, map_decompiler::MapDecompilerTab, model_viewer::ModelViewerTab};
+use crate::tabs::{animator::AnimatorTab, compiler::CompilerTab, map_decompiler::MapDecompilerTab, model_viewer::ModelViewerTab, retargeter::RetargeterTab};
 use eframe::egui::{self, Color32, RichText};
 use files::FilesDir;
 use session::Session;
@@ -22,11 +22,13 @@ enum HeaderAction {
     Clear(bool),
 }
 
-/// What the central panel shows. `Compiler` (the MDL Compiler and MDL Decompiler pages) and
+/// What the central panel shows. `Retargeter` and `Animator` (the Animation Editor) are the
+/// pages of the Animator tab; `Compiler` (the MDL Compiler and MDL Decompiler pages) and
 /// `MapDecompiler` are the pages of the one Compilers & Decompilers tab.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Animator,
+    Retargeter,
     ModelViewer,
     Compiler,
     MapDecompiler,
@@ -35,6 +37,15 @@ pub enum Tab {
 impl Tab {
     fn compilers(self) -> bool {
         matches!(self, Tab::Compiler | Tab::MapDecompiler)
+    }
+
+    fn animators(self) -> bool {
+        matches!(self, Tab::Retargeter | Tab::Animator)
+    }
+
+    /// Is `self` the same top-bar tab as `other`?
+    fn same_group(self, other: Tab) -> bool {
+        self == other || (self.compilers() && other.compilers()) || (self.animators() && other.animators())
     }
 }
 
@@ -88,6 +99,9 @@ pub struct GoldenStunstick {
     compiler: CompilerTab,
     map_decompiler: MapDecompilerTab,
     animator: AnimatorTab,
+    retargeter: RetargeterTab,
+    /// the Animator page shown last (the tab button goes back to it)
+    animator_page: Tab,
     /// the Compilers & Decompilers page shown last (the tab button goes back to it)
     compilers_page: Tab,
     last_title: String,
@@ -130,6 +144,8 @@ impl GoldenStunstick {
             compiler: CompilerTab::default(),
             map_decompiler: MapDecompilerTab::default(),
             animator: AnimatorTab::default(),
+            retargeter: RetargeterTab::default(),
+            animator_page: Tab::Animator,
             compilers_page: Tab::Compiler,
             last_title: String::new(),
             pending_model: None,
@@ -138,9 +154,13 @@ impl GoldenStunstick {
         }
     }
 
-    /// Command line: `--session <name>` opens a session, `--tab animator|viewer|compiler|
-    /// mdldecompiler|mapdecompiler` picks the tab (the last three: pages of Compilers &
-    /// Decompilers) and `--model <models/...mdl>` opens a model in the viewer.
+    /// Command line: `--session <name>` opens a session, `--tab retargeter|animator|viewer|
+    /// compiler|mdldecompiler|mapdecompiler` picks the tab (the first two: pages of the
+    /// Animator; the last three: pages of Compilers & Decompilers) and `--model
+    /// <models/...mdl>` opens a model in the viewer. `--retarget-source <mdl>
+    /// --retarget-target <mdl> [--retarget-seq <name>] [--retarget-match limbs|all|off]
+    /// [--retarget-correct <bone>=<tilt>,<lean>,<turn>[,<fwd>,<left>,<up>][,carry]]...
+    /// [--retarget-export <smd|dmx>] [--retarget-send]` runs the Animation Retargeter.
     /// `--decompile-map <bsp or maps/name.bsp>` (with `--map-out`, `--map-ref`, `--map-vmf-dir`,
     /// `--autofix`, `--ask-fixes`, `--approve-fixes`, `--screenshot`) runs the Map Decompiler.
     pub fn apply_args(&mut self, args: &[String]) {
@@ -153,7 +173,8 @@ impl GoldenStunstick {
             }
         }
         match get("--tab").as_deref() {
-            Some("animator") => self.tab = Tab::Animator,
+            Some("animator") | Some("editor") => self.tab = Tab::Animator,
+            Some("retargeter") | Some("retarget") => self.tab = Tab::Retargeter,
             Some("compiler") | Some("mdlcompiler") => {
                 self.tab = Tab::Compiler;
                 self.compiler.page = crate::tabs::compiler::Page::Compile;
@@ -178,6 +199,26 @@ impl GoldenStunstick {
                 }
             }
         }
+        let (rs, rt) = (get("--retarget-source"), get("--retarget-target"));
+        if rs.is_some() || rt.is_some() {
+            self.tab = Tab::Retargeter;
+            // every --retarget-correct <bone>=<tilt>,<lean>,<turn>[,<fwd>,<left>,<up>][,carry]
+            let corrections: Vec<String> = args.windows(2).filter(|w| w[0] == "--retarget-correct").map(|w| w[1].clone()).collect();
+            let cli = crate::tabs::retargeter::RetargetCli {
+                source: rs,
+                target: rt,
+                seq: get("--retarget-seq"),
+                export: get("--retarget-export").map(PathBuf::from),
+                send: args.iter().any(|a| a == "--retarget-send"),
+                match_rest: get("--retarget-match"),
+                corrections,
+                started: false,
+            };
+            if let Err(e) = self.retargeter.cli_setup(cli) {
+                eprintln!("{e}");
+                self.error_popup = Some(e);
+            }
+        }
         if let Some(m) = get("--decompile") {
             self.tab = Tab::Compiler;
             let has = |k: &str| args.iter().any(|a| a == k);
@@ -199,7 +240,7 @@ impl GoldenStunstick {
         if let Some(p) = get("--viewer-page") {
             self.viewer.set_panel(&p);
         }
-        if let Some(p) = get("--screenshot").filter(|_| self.tab != Tab::Compiler && self.tab != Tab::MapDecompiler) {
+        if let Some(p) = get("--screenshot").filter(|_| matches!(self.tab, Tab::Animator | Tab::ModelViewer)) {
             let focus = get("--focus-bone").map(|b| (b, get("--focus-dist").and_then(|d| d.parse().ok()).unwrap_or(12.0)));
             if self.tab == Tab::Animator {
                 self.animator.cli_screenshot(PathBuf::from(p), focus);
@@ -391,8 +432,8 @@ impl GoldenStunstick {
         });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            for (t, label) in [(Tab::Animator, "Animator"), (Tab::ModelViewer, "Model Viewer"), (self.compilers_page, "Compilers & Decompilers")] {
-                let sel = self.tab == t || (t.compilers() && self.tab.compilers());
+            for (t, label) in [(self.animator_page, "Animator"), (Tab::ModelViewer, "Model Viewer"), (self.compilers_page, "Compilers & Decompilers")] {
+                let sel = self.tab.same_group(t);
                 let text = if sel { RichText::new(label).strong().color(accent) } else { RichText::new(label) };
                 if ui.add(egui::Button::selectable(sel, text).min_size(egui::vec2(150.0, 26.0))).clicked() && !sel {
                     self.tab = t;
@@ -668,7 +709,7 @@ impl GoldenStunstick {
             ui.heading(RichText::new("Golden Stunstick").size(30.0).color(self.shared.theme.accent));
             ui.label("Source engine modding workbench");
             ui.add_space(16.0);
-            ui.label("Start with Files > New Session (or Open Session) to unlock the Animator, Model Viewer and Compilers & Decompilers (MDL Compiler, MDL Decompiler, Map Decompiler).");
+            ui.label("Start with Files > New Session (or Open Session) to unlock the Animator (Animation Editor, Animation Retargeter), Model Viewer and Compilers & Decompilers (MDL Compiler, MDL Decompiler, Map Decompiler).");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
@@ -686,7 +727,7 @@ impl GoldenStunstick {
     /// SMD or a model has loaded), save the whole window, whatever tab is open, and close.
     fn window_shot_tick(&mut self, ctx: &egui::Context) {
         let Some((path, frames)) = &mut self.window_shot else { return };
-        if self.mounting.is_none() {
+        if self.mounting.is_none() && !self.retargeter.busy() {
             *frames += 1;
         }
         ctx.request_repaint();
@@ -701,6 +742,31 @@ impl GoldenStunstick {
                 c.send_viewport_cmd(egui::ViewportCommand::Close);
                 c.request_repaint();
             });
+        }
+    }
+
+    /// The pages of the Animator tab.
+    fn animator_pages(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (tab, label) in [(Tab::Animator, "Animation Editor"), (Tab::Retargeter, "Animation Retargeter")] {
+                if ui.selectable_label(self.tab == tab, RichText::new(label).strong()).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    /// The Animation Retargeter handed over an SMD: open it in the Animation Editor.
+    fn retarget_to_editor(&mut self) {
+        let Some(p) = self.retargeter.send_to_editor.take() else { return };
+        if self.animator.has_rig() {
+            self.tab = Tab::Animator;
+            self.animator.request_import_smd(p, &mut self.shared);
+        } else {
+            self.shared.error(format!(
+                "Saved {}. Open the target model's QC in the Animation Editor first (decompile the model with the MDL Decompiler to get one), then press Send to Animation Editor again or use Import SMD... with this file.",
+                p.display()
+            ));
         }
     }
 
@@ -770,7 +836,17 @@ impl eframe::App for GoldenStunstick {
                         self.map_decompiler.ui(ui, &mut self.shared);
                     }
                 }
-                Tab::Animator => self.animator.ui(ui, &mut self.shared),
+                Tab::Animator | Tab::Retargeter => {
+                    self.animator_pages(ui);
+                    ui.separator();
+                    self.animator_page = self.tab;
+                    if self.tab == Tab::Animator {
+                        self.animator.ui(ui, &mut self.shared);
+                    } else {
+                        self.retargeter.ui(ui, &mut self.shared);
+                        self.retarget_to_editor();
+                    }
+                }
             }
         });
 

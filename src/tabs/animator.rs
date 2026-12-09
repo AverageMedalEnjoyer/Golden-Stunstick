@@ -582,6 +582,17 @@ impl AnimatorTab {
         }
     }
 
+    /// Is a QC open?
+    pub fn has_rig(&self) -> bool {
+        self.rig.is_some()
+    }
+
+    /// Import an SMD as a new animation, the way Import SMD... does (asks about unsaved
+    /// changes and skeleton differences first). Used by the Animation Retargeter.
+    pub fn request_import_smd(&mut self, path: PathBuf, sh: &mut Shared) {
+        self.run_or_confirm(PendingAction::ImportSmd(path), sh);
+    }
+
     /// Import an SMD animation: warn first if its bones differ from the QC's.
     fn import_smd(&mut self, path: &Path, sh: &mut Shared) {
         let Some(rig) = &self.rig else { return };

@@ -469,7 +469,9 @@ pub fn paint_viewport(ui: &egui::Ui, rect: egui::Rect, renderer: SharedRenderer,
             r.paint(gl, &info, &frame);
         }
     });
-    ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
+    // clipped to the viewport itself: the callback clears its clip rectangle, which would
+    // otherwise be the whole panel (and wipe a second viewport next to this one)
+    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).add(egui::PaintCallback { rect, callback: Arc::new(cb) });
 }
 
 // ---------------------------------------------------------------------------

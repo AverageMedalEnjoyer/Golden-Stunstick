@@ -1,7 +1,12 @@
-# Animator
+# Animator: Animation Editor
 
-The Animator animates the skeleton of a model described by a `.qc` file – typically a model you
-decompiled with the MDL Decompiler (Compilers & Decompilers tab), or your own source files.
+The **Animator** tab has two pages: the **Animation Editor** (this page) and the
+[Animation Retargeter](AnimationRetargeter.md), which moves an animation from one model onto
+another.
+
+The Animation Editor animates the skeleton of a model described by a `.qc` file – typically a
+model you decompiled with the MDL Decompiler (Compilers & Decompilers tab), or your own source
+files. Animations made with the retargeter open here with **Send to Animation Editor**.
 
 ## Opening a QC
 

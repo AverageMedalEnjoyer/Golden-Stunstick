@@ -13,6 +13,7 @@ pub mod mapgeom;
 pub mod mapref;
 pub mod mapverify;
 pub mod render;
+pub mod retarget;
 pub mod scene;
 pub mod sound;
 pub mod verify;
